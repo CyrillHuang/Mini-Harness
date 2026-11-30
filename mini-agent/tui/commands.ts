@@ -37,6 +37,11 @@ export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
     description: "Switch active model for the current provider",
   },
   {
+    name: "/effort",
+    usage: "/effort [off|low|high|max]",
+    description: "Switch reasoning effort (off, low, high, max)",
+  },
+  {
     name: "/jobs",
     usage: "/jobs",
     description: "List background jobs in the current session",

@@ -96,11 +96,24 @@ export function createOpenAICompatibleRequest(
   tools: ToolSchema[],
   system = "",
 ) {
+  // 找到当前轮次的最后一条 user 消息：
+  // - 该 user 之后的 assistant 消息（本轮工具调用循环）必须带回 reasoning_content（DeepSeek 思考模式要求）
+  // - 之前已完成轮次的 assistant 消息发给 API 时剥离 reasoning_content 以节省上下文 token
+  let lastUserIndex = -1
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === "user") {
+      lastUserIndex = i
+      break
+    }
+  }
+
   return {
     model,
     messages: [
       ...(system.length > 0 ? [{ role: "system" as const, content: system }] : []),
-      ...messages.map(toOpenAICompatibleMessage),
+      ...messages.map((message, index) =>
+        toOpenAICompatibleMessage(message, index > lastUserIndex),
+      ),
     ],
     ...(tools.length > 0
       ? {
@@ -232,15 +245,71 @@ export async function* streamOpenAICompatibleModel(
     stream: true,
     stream_options: { include_usage: true },
   }
-  const response = await postChatCompletions(connection, streamRequest, signal)
+
+  // 流式请求改用「空闲超时」而非总时长硬超时：
+  // 只要服务器持续吐出思考/正文/心跳字节，每次收到数据块都会重置计时器，避免长思考被误掐断。
+  const idleTimeoutMs = connection.timeoutMs
+  const streamController = new AbortController()
+  let timedOut = false
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+
+  const clearIdleTimer = () => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer)
+      idleTimer = undefined
+    }
+  }
+  const resetIdleTimer = () => {
+    clearIdleTimer()
+    if (!idleTimeoutMs || idleTimeoutMs <= 0) return
+    idleTimer = setTimeout(() => {
+      timedOut = true
+      const seconds = Math.max(1, Math.round(idleTimeoutMs / 1000))
+      streamController.abort(
+        new Error(`LLM stream timed out after ${seconds}s without data`),
+      )
+    }, idleTimeoutMs)
+  }
+
+  const onExternalAbort = () => {
+    clearIdleTimer()
+    streamController.abort(signal?.reason)
+  }
+  if (signal) {
+    if (signal.aborted) {
+      streamController.abort(signal.reason)
+    } else {
+      signal.addEventListener("abort", onExternalAbort, { once: true })
+    }
+  }
 
   try {
-    for await (const data of parseSse(response.body)) {
+    resetIdleTimer()
+    const response = await postChatCompletions(
+      { ...connection, timeoutMs: undefined },
+      streamRequest,
+      streamController.signal,
+    )
+    resetIdleTimer()
+
+    for await (const data of parseSse(response.body, resetIdleTimer)) {
       yield parseOpenAIChunk(data)
     }
   } catch (error) {
     if (signal?.aborted) throw error
+    if (timedOut) {
+      throw createLlmRequestError(
+        {
+          message: errorMessage(streamController.signal.reason ?? error),
+          code: "NETWORK",
+        },
+        { cause: error },
+      )
+    }
     throw normalizeLlmError(error)
+  } finally {
+    clearIdleTimer()
+    signal?.removeEventListener("abort", onExternalAbort)
   }
 }
 
@@ -305,14 +374,16 @@ export function toOpenAICompatibleDelta(chunk: OpenAIChunk): LlmDelta | undefine
   return Object.keys(delta).length > 0 ? delta : undefined
 }
 
+export type ReasoningEffort = "off" | "low" | "high" | "max"
+
 export type OpenAIProviderConfig = {
   provider: string
   baseUrlEnv: string
   apiKeyEnv: string
   modelEnv: string
   contextWindowEnv: string
-  thinkingEnv?: string
-  extraBody?: (thinkingEnabled: boolean) => Record<string, unknown>
+  effort?: ReasoningEffort
+  extraBody?: (effort: ReasoningEffort) => Record<string, unknown>
   maxRetries?: number
   baseRetryDelayMs?: number
   timeoutMs?: number
@@ -337,10 +408,8 @@ export function createOpenAICompatibleAdapter(
   const contextWindow = rawContextWindow
     ? readPositiveIntEnv(rawContextWindow, 0) || undefined
     : undefined
-  const thinkingEnabled = config.thinkingEnv
-    ? isTruthyEnv(env[config.thinkingEnv])
-    : false
-  const extraBody = config.extraBody?.(thinkingEnabled) ?? {}
+  const effort: ReasoningEffort = config.effort ?? "high"
+  const extraBody = config.extraBody?.(effort) ?? {}
   const maxRetries = config.maxRetries ?? 2
   const baseDelayMs = config.baseRetryDelayMs ?? 400
   const connection: OpenAIConnection = {
@@ -503,11 +572,6 @@ function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
-function isTruthyEnv(raw: string | undefined): boolean {
-  const normalized = raw?.trim().toLowerCase()
-  return normalized === "1" || normalized === "true" || normalized === "yes"
-}
-
 type ProviderErrorBody = {
   code?: unknown
   type?: unknown
@@ -591,7 +655,7 @@ function stringValue(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined
 }
 
-function toOpenAICompatibleMessage(message: Message) {
+function toOpenAICompatibleMessage(message: Message, includeReasoning = false) {
   if (message.role === "user") {
     return { role: "user", content: message.text }
   }
@@ -600,6 +664,9 @@ function toOpenAICompatibleMessage(message: Message) {
     return {
       role: "assistant",
       content: message.text,
+      ...(includeReasoning && message.reasoning !== undefined
+        ? { reasoning_content: message.reasoning }
+        : {}),
       ...(message.toolCalls?.length
         ? {
             tool_calls: message.toolCalls.map((call) => ({

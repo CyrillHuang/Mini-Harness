@@ -59,6 +59,12 @@ export type CompactionResult = Readonly<{
   retainedSeqs: number[]
 }>
 
+export type SessionModelConfig = Readonly<{
+  provider: string
+  model?: string
+  effort?: string
+}>
+
 export type SessionEventMap = {
   "session/start": {
     data: {
@@ -74,6 +80,14 @@ export type SessionEventMap = {
     data: {
       sessionId: string
       sessionName: string
+    }
+    surfaceOp?: never
+  }
+  "session/model": {
+    data: {
+      provider: string
+      model?: string
+      effort?: string
     }
     surfaceOp?: never
   }
@@ -174,6 +188,7 @@ export class Session {
     toolName: string
     outcome: SessionApprovalOutcome
   }>()
+  private _modelConfig?: SessionModelConfig
   private recoveryNotice?: string
   private initialized = false
   private pending: Promise<void> = Promise.resolve()
@@ -228,6 +243,13 @@ export class Session {
           throw new Error("Session rename targets a different session")
         }
         session._sessionName = entry.data.sessionName
+      }
+      if (entry.type === "session/model") {
+        session._modelConfig = Object.freeze({
+          provider: entry.data.provider,
+          ...(entry.data.model ? { model: entry.data.model } : {}),
+          ...(entry.data.effort ? { effort: entry.data.effort } : {}),
+        })
       }
       if (entry.type === "approval/decided") {
         session.approvalOutcomes.set(entry.data.callId, {
@@ -404,6 +426,13 @@ export class Session {
     this.nextSeq += 1
     this.log.push(record)
     if (record.type === "session/rename") this._sessionName = record.data.sessionName
+    if (record.type === "session/model") {
+      this._modelConfig = Object.freeze({
+        provider: record.data.provider,
+        ...(record.data.model ? { model: record.data.model } : {}),
+        ...(record.data.effort ? { effort: record.data.effort } : {}),
+      })
+    }
     if (record.type === "approval/decided") {
       this.approvalOutcomes.set(record.data.callId, {
         toolName: record.data.toolName,
@@ -424,6 +453,40 @@ export class Session {
       type: "session/rename",
       data: { sessionId: this.sessionId, sessionName },
     })
+  }
+
+  /** 记录该会话最近一次使用的 provider / model / effort，用于恢复会话时还原。 */
+  async recordModel(
+    provider: string,
+    model?: string,
+    effort?: string,
+  ): Promise<LogEntry | undefined> {
+    const normalizedProvider = provider.trim()
+    if (!normalizedProvider) {
+      throw new Error("provider must not be empty")
+    }
+    const normalizedModel = model?.trim() || undefined
+    const normalizedEffort = effort?.trim() || undefined
+    if (
+      this._modelConfig?.provider === normalizedProvider &&
+      this._modelConfig?.model === normalizedModel &&
+      this._modelConfig?.effort === normalizedEffort
+    ) {
+      return undefined
+    }
+    return this.append({
+      type: "session/model",
+      data: {
+        provider: normalizedProvider,
+        ...(normalizedModel ? { model: normalizedModel } : {}),
+        ...(normalizedEffort ? { effort: normalizedEffort } : {}),
+      },
+    })
+  }
+
+  /** 返回该会话最后记录的 provider / model 配置。 */
+  modelConfig(): SessionModelConfig | undefined {
+    return this._modelConfig
   }
 
   /** 返回可恢复的工具审批决定。 */
@@ -696,6 +759,15 @@ const eventDataRules: Record<keyof SessionEventMap, (data: unknown) => boolean> 
       rename.sessionId.length > 0 &&
       typeof rename.sessionName === "string" &&
       rename.sessionName.trim().length > 0
+    )
+  },
+  "session/model": (data) => {
+    const value = data as { provider?: unknown; model?: unknown; effort?: unknown } | undefined
+    return (
+      typeof value?.provider === "string" &&
+      value.provider.trim().length > 0 &&
+      (value.model === undefined || typeof value.model === "string") &&
+      (value.effort === undefined || typeof value.effort === "string")
     )
   },
   "approval/decided": (data) => {

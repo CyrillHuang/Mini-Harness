@@ -1,9 +1,21 @@
 import assert from "node:assert/strict"
+import { emitKeypressEvents } from "node:readline"
+import { PassThrough } from "node:stream"
 import { matchSlashCommands, parseSlashCommand } from "../tui/commands.js"
 import { TuiRenderer } from "../tui/renderer.js"
 import { buildResumeRows } from "../tui/resume-picker.js"
-import { TuiState } from "../tui/state.js"
-import { displayWidth, isMouseSequence, moveCursorLeft, moveCursorRight } from "../tui/terminal.js"
+import { thinkingToggleId, TuiState } from "../tui/state.js"
+import {
+  CsiReassembler,
+  displayWidth,
+  isMouseSequence,
+  isNewlineKey,
+  layoutInputLines,
+  moveCursorLeft,
+  moveCursorRight,
+  normalizeKeypress,
+  type KeypressInfo,
+} from "../tui/terminal.js"
 import { createTuiTheme } from "../tui/theme.js"
 
 // 1. UTF-16 surrogate pair safety (emoji / astral plane characters)
@@ -43,7 +55,8 @@ assert.ok(!rendered.includes("\x1b[2J"), "renderer must not emit full-screen cle
 assert.ok(rendered.includes("\x1b[?2026h") && rendered.includes("\x1b[?2026l"), "renderer should wrap frame in synchronized output")
 
 // 4. Claude Code-style slash command matching & menu rendering
-assert.equal(matchSlashCommands("/").length, 12)
+assert.equal(matchSlashCommands("/").length, 13)
+assert.equal(matchSlashCommands("/ef")[0]?.name, "/effort")
 assert.deepEqual(matchSlashCommands("/pro").slice(0, 2).map((c) => c.name), ["/prompt", "/provider"])
 assert.equal(matchSlashCommands("/prom")[0]?.name, "/prompt")
 assert.equal(matchSlashCommands("/prov")[0]?.name, "/provider")
@@ -83,5 +96,129 @@ assert.ok(state.activeSlashCommands().some((c) => c.name === "/status"))
 renderer.render(state)
 assert.ok(rendered.includes("/status"))
 assert.ok(rendered.includes("/subagents"))
+
+// 6. Multi-line / wrapped CJK input layout & exact cursor tracking
+const wrapped = layoutInputLines("中文测试内容超过第一行长度", 13, 18)
+assert.equal(wrapped.lines.length, 2)
+assert.equal(wrapped.lines[0], "> 中文测试内容超")
+assert.equal(wrapped.lines[1], "  过第一行长度")
+assert.equal(wrapped.cursorRow, 1)
+assert.equal(wrapped.cursorCol, 2 + displayWidth("过第一行长度") + 1)
+
+const explicit = layoutInputLines("first line\nsecond", 17, 40)
+assert.deepEqual(explicit.lines, ["> first line", "  second"])
+assert.equal(explicit.cursorRow, 1)
+assert.equal(explicit.cursorCol, 9)
+
+const midCursor = layoutInputLines("first line\nsecond", 10, 40)
+assert.equal(midCursor.cursorRow, 0)
+assert.equal(midCursor.cursorCol, 13)
+
+// Renderer places cursor on visual line 2 at exact column (not clamped to far right)
+const longState = new TuiState()
+longState.setInput("中文测试内容超过第一行长度")
+let multiFrame = ""
+const narrowRenderer = new TuiRenderer((chunk) => { multiFrame = chunk }, theme, () => 12, () => 18)
+narrowRenderer.render(longState)
+// totalRows=12, footer=[hint, sep, line0, line1, sep] (5 rows) -> height=7, line1 is row 7+3+1=11, col=15
+assert.ok(multiFrame.includes("\x1b[11;15H"), `expected cursor at row 11 col 15, got: ${JSON.stringify(multiFrame.slice(-40))}`)
+
+// 7. Kitty CSI-u (including NumLock/CapsLock 3-digit modifiers, subparams, modifyOtherKeys) & Bracketed Paste via real Node readline
+const shiftEnter = normalizeKeypress(undefined, { sequence: "\x1b[13;2u" })
+assert.ok(shiftEnter)
+assert.equal(shiftEnter.key.name, "return")
+assert.equal(shiftEnter.key.shift, true)
+assert.equal(isNewlineKey(shiftEnter.key), true)
+assert.equal(isNewlineKey({ name: "return", shift: false, meta: false }), false)
+assert.equal(isNewlineKey({ name: "enter", sequence: "\n" }), true)
+assert.equal(isNewlineKey({ name: "return", meta: true, sequence: "\x1b\r" }), true)
+
+const ctrlC = normalizeKeypress(undefined, { sequence: "\x1b[99;5u" })
+assert.ok(ctrlC)
+assert.equal(ctrlC.key.name, "c")
+assert.equal(ctrlC.key.ctrl, true)
+const esc = normalizeKeypress(undefined, { sequence: "\x1b[27u" })
+assert.ok(esc)
+assert.equal(esc.key.name, "escape")
+
+// End-to-end through Node's actual emitKeypressEvents + CsiReassembler
+const stream = new PassThrough()
+emitKeypressEvents(stream)
+const reassembler = new CsiReassembler()
+const events: Array<{ text: string | undefined; key: KeypressInfo }> = []
+stream.on("keypress", (text: string | undefined, key: KeypressInfo) => {
+  const assembled = reassembler.feed(text, key)
+  if (!assembled) return
+  if (assembled.key.name === "paste-start" || assembled.key.name === "paste-end") {
+    events.push(assembled)
+    return
+  }
+  const normalized = normalizeKeypress(assembled.text, assembled.key)
+  if (normalized) events.push(normalized)
+})
+
+// NumLock + Shift + Enter (\x1b[13;130u) used to leak "0u"!
+stream.write("\x1b[13;130u")
+assert.equal(events.length, 1, `NumLock+Shift+Enter must emit 1 event, got ${JSON.stringify(events)}`)
+assert.equal(events[0]?.key.name, "return")
+assert.equal(events[0]?.key.shift, true)
+assert.equal(isNewlineKey(events[0]!.key), true)
+
+// NumLock + plain Enter (\x1b[13;129u) must submit (not newline)
+events.length = 0
+stream.write("\x1b[13;129u")
+assert.equal(events.length, 1)
+assert.equal(events[0]?.key.name, "return")
+assert.equal(events[0]?.key.shift, false)
+assert.equal(isNewlineKey(events[0]!.key), false)
+
+// Multi-param CSI-u (\x1b[13;2;0u, \x1b[13;2:0u) & xterm modifyOtherKeys (\x1b[27;2;13~)
+for (const seq of ["\x1b[13;2;0u", "\x1b[13;2:0u", "\x1b[27;2;13~"]) {
+  events.length = 0
+  stream.write(seq)
+  assert.equal(events.length, 1, `sequence ${JSON.stringify(seq)} leaked chars: ${JSON.stringify(events)}`)
+  assert.equal(isNewlineKey(events[0]!.key), true)
+}
+
+// Key release (\x1b[13;2:3u) and private CSI query response (\x1b[?0u) must be ignored cleanly
+events.length = 0
+stream.write("\x1b[13;2:3u\x1b[?0u")
+assert.equal(events.length, 0, `release / private CSI must not leak: ${JSON.stringify(events)}`)
+
+// Bracketed paste wraps multi-line paste in paste-start / paste-end
+events.length = 0
+stream.write("\x1b[200~line1\r\nline2\x1b[201~")
+assert.equal(events[0]?.key.name, "paste-start")
+assert.equal(events.at(-1)?.key.name, "paste-end")
+
+// 8. Live streaming reasoning & auto-collapsed expandable thinking block
+const thinkState = new TuiState()
+let thinkFrame = ""
+const thinkRenderer = new TuiRenderer((chunk) => { thinkFrame = chunk }, createTuiTheme(false), () => 24, () => 70)
+thinkState.begin("Solve puzzle")
+thinkState.append({ reasoning: "Step A: analyze constraints\nStep B: check edge cases" })
+thinkRenderer.render(thinkState)
+assert.ok(thinkFrame.includes("thinking..."), "live reasoning should render while streaming")
+assert.ok(thinkFrame.includes("Step A: analyze constraints"))
+
+// After completion, thinking auto-collapses into a single toggleable line
+thinkState.sync(
+  [
+    { role: "user", text: "Solve puzzle" },
+    { role: "assistant", text: "Answer is 42.", reasoning: "Step A: analyze constraints\nStep B: check edge cases" },
+  ],
+  [{ seq: 1, time: Date.now(), type: "assistant/message", data: { role: "assistant", text: "Answer is 42." }, surfaceOp: "append" }],
+)
+thinkState.finish({ kind: "completed" })
+thinkRenderer.render(thinkState)
+assert.ok(thinkFrame.includes("> thinking ("), "completed reasoning should auto-collapse")
+assert.ok(!thinkFrame.includes("Step A: analyze constraints"), "collapsed reasoning must hide body")
+assert.ok(thinkFrame.includes("Answer is 42."))
+
+// Toggling thinking block expands full reasoning content
+thinkState.toggleTool(thinkingToggleId(1))
+thinkRenderer.render(thinkState)
+assert.ok(thinkFrame.includes("v thinking ("))
+assert.ok(thinkFrame.includes("│ Step A: analyze constraints"))
 
 console.log("tui terminal and state acceptance passed")

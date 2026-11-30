@@ -5,11 +5,16 @@ import type { LlmDelta, Message } from "../types.js"
 import { matchSlashCommands, type SlashCommandSpec } from "./commands.js"
 import { moveCursorLeft, moveCursorRight } from "./terminal.js"
 
+export function thinkingToggleId(messageIndex: number): string {
+  return `thinking:${messageIndex}`
+}
+
 /** 保存当前一次交互的显示数据，不持有终端或 Agent。 */
 export class TuiState {
   messages: readonly Message[] = []
   pendingUserText = ""
   pendingText = ""
+  pendingReasoning = ""
   running = false
   input = ""
   cursor = 0
@@ -39,6 +44,7 @@ export class TuiState {
     this.messages = []
     this.pendingUserText = ""
     this.pendingText = ""
+    this.pendingReasoning = ""
     this.running = false
     this.input = ""
     this.cursor = 0
@@ -74,6 +80,7 @@ export class TuiState {
   /** 进入一个 Agent turn；也用于后台通知唤醒的自主 turn。 */
   beginTurn(): void {
     this.pendingText = ""
+    this.pendingReasoning = ""
     this.running = true
     this.reason = undefined
     this.approval = undefined
@@ -246,6 +253,7 @@ export class TuiState {
       .find((entry) => entry.type === "assistant/message")?.seq
     if (latestAssistantSeq !== undefined && latestAssistantSeq > this.lastAssistantSeq) {
       this.pendingText = ""
+      this.pendingReasoning = ""
       this.lastAssistantSeq = latestAssistantSeq
     }
 
@@ -254,26 +262,39 @@ export class TuiState {
     for (const entry of entries) {
       if (entry.type === "tool/call") this.startedToolIds.add(entry.data.id)
     }
-    const toolCalls = messages.flatMap((message) =>
-      message.role === "assistant" ? message.toolCalls ?? [] : [],
-    )
-    if (!this.focusedToolId || !toolCalls.some((call) => call.id === this.focusedToolId)) {
-      this.focusedToolId = toolCalls.at(-1)?.id
+    const focusableIds = this.expandableIds()
+    if (!this.focusedToolId || !focusableIds.includes(this.focusedToolId)) {
+      this.focusedToolId = focusableIds.at(-1)
     }
   }
 
+  /** 按界面出现顺序返回所有可折叠/展开条目的 ID（思考块 + 工具调用）。 */
+  expandableIds(): string[] {
+    const ids: string[] = []
+    this.messages.forEach((message, index) => {
+      if (message.role !== "assistant") return
+      if (message.reasoning?.trim()) ids.push(thinkingToggleId(index))
+      for (const call of message.toolCalls ?? []) ids.push(call.id)
+    })
+    return ids
+  }
+
   append(delta: LlmDelta): void {
-    if (this.running) this.pendingText += delta.text ?? ""
+    if (!this.running) return
+    if (delta.reasoning) this.pendingReasoning += delta.reasoning
+    if (delta.text) this.pendingText += delta.text
   }
 
   /** 丢弃失败请求留下的流式草稿。 */
   discardPendingText(): void {
     this.pendingText = ""
+    this.pendingReasoning = ""
   }
 
   finish(reason: TurnEndReason): void {
     this.running = false
     this.pendingText = ""
+    this.pendingReasoning = ""
     this.reason = reason
   }
 }

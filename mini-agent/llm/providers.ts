@@ -1,17 +1,25 @@
-import { chmodSync } from "node:fs"
+import { chmodSync, existsSync } from "node:fs"
 import { join } from "node:path"
 import { Service, type Context } from "@deepseek-ai/cordis"
 import { readJsonSafeSync, writeJsonAtomicSync } from "../core/fs-atomic.js"
-import { readPositiveIntEnv } from "../core/utils.js"
 import { agentStateDir } from "../session/storage-path.js"
 import { createLlmRequestError } from "./errors.js"
 import {
   createOpenAICompatibleAdapter,
   listOpenAICompatibleModels,
+  type ReasoningEffort,
 } from "./openai-compatible.js"
 import type { LlmAdapter } from "./service.js"
 
+export type { ReasoningEffort }
 export type SupportedProviderId = "qwen" | "deepseek"
+
+export const REASONING_EFFORTS: readonly ReasoningEffort[] = ["off", "low", "high", "max"]
+export const DEFAULT_REASONING_EFFORT: ReasoningEffort = "high"
+
+export function isReasoningEffort(value: string): value is ReasoningEffort {
+  return value === "off" || value === "low" || value === "high" || value === "max"
+}
 
 export type ProviderSpec = Readonly<{
   id: SupportedProviderId
@@ -22,8 +30,7 @@ export type ProviderSpec = Readonly<{
   apiKeyEnv: string
   modelEnv: string
   contextWindowEnv: string
-  thinkingEnv: string
-  extraBody: (thinkingEnabled: boolean) => Record<string, unknown>
+  extraBody: (effort: ReasoningEffort) => Record<string, unknown>
 }>
 
 export const PROVIDER_SPECS: Readonly<Record<SupportedProviderId, ProviderSpec>> = {
@@ -36,10 +43,12 @@ export const PROVIDER_SPECS: Readonly<Record<SupportedProviderId, ProviderSpec>>
     apiKeyEnv: "DASHSCOPE_API_KEY",
     modelEnv: "QWEN_MODEL",
     contextWindowEnv: "QWEN_CONTEXT_WINDOW",
-    thinkingEnv: "QWEN_THINKING",
-    extraBody: (thinkingEnabled) => ({
-      enable_thinking: thinkingEnabled,
-    }),
+    extraBody: (effort) => {
+      if (effort === "off") return { enable_thinking: false }
+      if (effort === "low") return { enable_thinking: true, thinking_budget: 2048 }
+      if (effort === "high") return { enable_thinking: true, thinking_budget: 8192 }
+      return { enable_thinking: true }
+    },
   },
   deepseek: {
     id: "deepseek",
@@ -50,10 +59,13 @@ export const PROVIDER_SPECS: Readonly<Record<SupportedProviderId, ProviderSpec>>
     apiKeyEnv: "DEEPSEEK_API_KEY",
     modelEnv: "DEEPSEEK_MODEL",
     contextWindowEnv: "DEEPSEEK_CONTEXT_WINDOW",
-    thinkingEnv: "DEEPSEEK_THINKING",
-    extraBody: (thinkingEnabled) => ({
-      thinking: { type: thinkingEnabled ? "enabled" : "disabled" },
-    }),
+    extraBody: (effort) => {
+      if (effort === "off") return { thinking: { type: "disabled" } }
+      return {
+        thinking: { type: "enabled" },
+        reasoning_effort: effort,
+      }
+    },
   },
 }
 
@@ -68,22 +80,29 @@ export type ProviderStatus = Readonly<{
   label: string
   active: boolean
   model: string
+  effort: ReasoningEffort
   baseUrl: string
   contextWindow: number
   hasApiKey: boolean
   maskedApiKey: string
 }>
 
-type SavedProviderEntry = {
-  apiKey?: string
-  model?: string
-  baseUrl?: string
+type AuthFile = {
+  version: 1
+  providers?: Partial<Record<SupportedProviderId, { apiKey?: string }>>
 }
 
-type SavedProvidersFile = {
+type SettingsFile = {
+  version: 1
+  defaultProvider?: SupportedProviderId
+  defaultEffort?: ReasoningEffort
+  models?: Partial<Record<SupportedProviderId, string>>
+}
+
+type LegacyProvidersFile = {
   version: 1
   activeProvider?: SupportedProviderId
-  providers?: Partial<Record<SupportedProviderId, SavedProviderEntry>>
+  providers?: Partial<Record<SupportedProviderId, { apiKey?: string; model?: string }>>
 }
 
 declare module "@deepseek-ai/cordis" {
@@ -93,38 +112,50 @@ declare module "@deepseek-ai/cordis" {
 }
 
 export type ProviderConfigOptions = {
+  /** CLI 显式传入的临时提供商覆盖（不覆写全局 settings.json）。 */
   initialProvider?: SupportedProviderId
+  /** 仅用于解析 agentStateDir（如测试隔离 MINI_AGENT_HOME）。 */
   env?: NodeJS.ProcessEnv
 }
 
-/** 管理受支持的 LLM 提供商配置（qwen / deepseek）、API Key 持久化、在线模型拉取与热切换。 */
+export type ApplySessionModelResult = Readonly<{
+  restored: boolean
+  status: ProviderStatus
+}>
+
+/**
+ * 借鉴 Pi / DSH 的双文件配置设计（不依赖 .env）：
+ * - <stateDir>/auth.json     (0600) 仅保存 API Key
+ * - <stateDir>/settings.json 保存用户最新默认提供商与各家已选模型
+ * - 支持按会话临时切换（persist: false），切回旧会话不会冲掉用户的全局最新偏好。
+ */
 export class ProviderConfigService extends Service {
   static inject = ["llm"]
 
-  private readonly env: NodeJS.ProcessEnv
-  private readonly file: string
+  private readonly authFile: string
+  private readonly settingsFile: string
+  private readonly legacyFile: string
+  private readonly auth: Partial<Record<SupportedProviderId, { apiKey: string }>> = {}
+  private cliOverrideProvider?: SupportedProviderId
+  private defaultProvider?: SupportedProviderId
+  private defaultEffort: ReasoningEffort = DEFAULT_REASONING_EFFORT
+  private _effort: ReasoningEffort = DEFAULT_REASONING_EFFORT
+  private readonly defaultModels: Partial<Record<SupportedProviderId, string>> = {}
+  private readonly runtimeModels: Partial<Record<SupportedProviderId, string>> = {}
   private _activeProvider: SupportedProviderId
-  private readonly saved: Partial<Record<SupportedProviderId, SavedProviderEntry>> = {}
 
   constructor(ctx: Context, options: ProviderConfigOptions = {}) {
     super(ctx, "providers")
-    this.env = options.env ?? process.env
-    this.file = join(agentStateDir(this.env), "providers.json")
+    const stateDir = agentStateDir(options.env ?? process.env)
+    this.authFile = join(stateDir, "auth.json")
+    this.settingsFile = join(stateDir, "settings.json")
+    this.legacyFile = join(stateDir, "providers.json")
 
-    const disk = this.loadSaved()
-    if (disk.providers) {
-      for (const id of SUPPORTED_PROVIDER_IDS) {
-        const entry = disk.providers[id]
-        if (entry) this.saved[id] = { ...entry }
-      }
-    }
+    this.loadAll()
 
-    const envProvider = this.env.MINI_AGENT_PROVIDER?.trim()
-    this._activeProvider =
-      options.initialProvider ??
-      (envProvider && isSupportedProvider(envProvider) ? envProvider : undefined) ??
-      disk.activeProvider ??
-      "qwen"
+    this.cliOverrideProvider = options.initialProvider
+    this._activeProvider = this.resolveDefaultProvider()
+    this._effort = this.defaultEffort
 
     ctx.effect(() => {
       const disposers = SUPPORTED_PROVIDER_IDS.map((id) => this.syncAdapter(id))
@@ -136,6 +167,10 @@ export class ProviderConfigService extends Service {
 
   get activeProvider(): SupportedProviderId {
     return this._activeProvider
+  }
+
+  get effort(): ReasoningEffort {
+    return this._effort
   }
 
   listProviders(): ProviderStatus[] {
@@ -150,6 +185,7 @@ export class ProviderConfigService extends Service {
       label: spec.label,
       active: id === this._activeProvider,
       model: resolved.model,
+      effort: this._effort,
       baseUrl: resolved.baseUrl,
       contextWindow: resolved.contextWindow,
       hasApiKey: resolved.apiKey.length > 0,
@@ -157,37 +193,117 @@ export class ProviderConfigService extends Service {
     }
   }
 
-  selectProvider(id: SupportedProviderId): ProviderStatus {
+  /** 切换当前提供商；默认同步写入 settings.json 作为用户最新默认配置。 */
+  selectProvider(
+    id: SupportedProviderId,
+    options: { persist?: boolean } = {},
+  ): ProviderStatus {
+    const persist = options.persist ?? true
     this._activeProvider = id
+    if (persist) {
+      this.cliOverrideProvider = undefined
+      this.defaultProvider = id
+      this.persistSettings()
+    }
     this.syncAdapter(id)
-    this.persist()
     return this.getProvider(id)
   }
 
   setApiKey(id: SupportedProviderId, apiKey: string): ProviderStatus {
     const trimmed = apiKey.trim()
-    this.saved[id] = { ...this.saved[id], apiKey: trimmed }
+    this.auth[id] = { apiKey: trimmed }
     this.syncAdapter(id)
-    this.persist()
+    this.persistAuth()
     return this.getProvider(id)
   }
 
-  /** 清除指定提供商的 API Key（即使 .env 中有配置也会显式置空，方便测试无 Key 场景）。 */
+  /** 清除指定提供商的 API Key。 */
   clearApiKey(id: SupportedProviderId): ProviderStatus {
     return this.setApiKey(id, "")
   }
 
-  setModel(model: string, id: SupportedProviderId = this._activeProvider): ProviderStatus {
+  /** 切换指定提供商的模型；默认同步写入 settings.json 作为用户最新默认配置。 */
+  setModel(
+    model: string,
+    id: SupportedProviderId = this._activeProvider,
+    options: { persist?: boolean } = {},
+  ): ProviderStatus {
     const trimmed = model.trim()
     if (!trimmed) throw new Error("Model name must not be empty")
     const settings = this.resolveSettings(id)
     if (!settings.apiKey) {
       throw missingKeyError(id)
     }
-    this.saved[id] = { ...this.saved[id], model: trimmed }
+    const persist = options.persist ?? true
+    this.runtimeModels[id] = trimmed
+    if (persist) {
+      this.defaultModels[id] = trimmed
+      this.persistSettings()
+    }
     this.syncAdapter(id)
-    this.persist()
     return this.getProvider(id)
+  }
+
+  /** 切换思考强度（off / low / high / max）；默认同步写入 settings.json。 */
+  setEffort(
+    effort: ReasoningEffort,
+    options: { persist?: boolean } = {},
+  ): ProviderStatus {
+    const persist = options.persist ?? true
+    this._effort = effort
+    if (persist) {
+      this.defaultEffort = effort
+      this.persistSettings()
+    }
+    for (const id of SUPPORTED_PROVIDER_IDS) {
+      this.syncAdapter(id)
+    }
+    return this.getProvider(this._activeProvider)
+  }
+
+  /** 将当前运行态恢复到用户的全局默认设置（新建会话或老会话无记录时使用）。 */
+  restoreDefault(): ProviderStatus {
+    this._effort = this.defaultEffort
+    for (const id of SUPPORTED_PROVIDER_IDS) {
+      this.runtimeModels[id] = this.defaultModels[id] ?? ""
+      this.syncAdapter(id)
+    }
+    this._activeProvider = this.resolveDefaultProvider()
+    this.syncAdapter(this._activeProvider)
+    return this.getProvider(this._activeProvider)
+  }
+
+  /**
+   * 切入某个历史会话时按会话级记录还原 provider + model + effort（不覆写全局 settings.json）；
+   * 若记录不存在、提供商不受支持或对应 Key 已清空，则平滑回退到用户全局最新默认。
+   */
+  applySessionModel(
+    config?: Readonly<{ provider: string; model?: string; effort?: string }>,
+  ): ApplySessionModelResult {
+    if (!config || !isSupportedProvider(config.provider)) {
+      return { restored: false, status: this.restoreDefault() }
+    }
+    const target = config.provider
+    const key = this.auth[target]?.apiKey?.trim() ?? ""
+    if (!key) {
+      return { restored: false, status: this.restoreDefault() }
+    }
+
+    for (const id of SUPPORTED_PROVIDER_IDS) {
+      this.runtimeModels[id] = this.defaultModels[id] ?? ""
+    }
+    const sessionModel = config.model?.trim()
+    if (sessionModel) {
+      this.runtimeModels[target] = sessionModel
+    }
+    this._effort = config.effort && isReasoningEffort(config.effort)
+      ? config.effort
+      : this.defaultEffort
+    this._activeProvider = target
+    for (const id of SUPPORTED_PROVIDER_IDS) {
+      this.syncAdapter(id)
+    }
+    return { restored: true, status: this.getProvider(target) }
   }
 
   /** 向当前提供商的 /models 接口在线拉取可用模型列表。 */
@@ -205,20 +321,25 @@ export class ProviderConfigService extends Service {
     )
   }
 
+  private resolveDefaultProvider(): SupportedProviderId {
+    if (this.cliOverrideProvider) return this.cliOverrideProvider
+    if (this.defaultProvider) return this.defaultProvider
+    for (const id of SUPPORTED_PROVIDER_IDS) {
+      if ((this.auth[id]?.apiKey?.trim() ?? "").length > 0) return id
+    }
+    return "qwen"
+  }
+
   private resolveSettings(id: SupportedProviderId) {
     const spec = PROVIDER_SPECS[id]
-    const saved = this.saved[id]
-    // saved.apiKey === "" 表示用户显式清空，不再回退到环境变量。
-    const apiKey = saved?.apiKey !== undefined
-      ? saved.apiKey.trim()
-      : (this.env[spec.apiKeyEnv]?.trim() || "")
-    const model = saved?.model?.trim() || this.env[spec.modelEnv]?.trim() || ""
-    const baseUrl = saved?.baseUrl?.trim() || this.env[spec.baseUrlEnv]?.trim() || spec.defaultBaseUrl
-    const contextWindow = readPositiveIntEnv(
-      this.env[spec.contextWindowEnv],
-      spec.defaultContextWindow,
-    )
-    return { apiKey, model, baseUrl, contextWindow }
+    const apiKey = this.auth[id]?.apiKey?.trim() ?? ""
+    const model = this.runtimeModels[id]?.trim() || this.defaultModels[id]?.trim() || ""
+    return {
+      apiKey,
+      model,
+      baseUrl: spec.defaultBaseUrl,
+      contextWindow: spec.defaultContextWindow,
+    }
   }
 
   private syncAdapter(id: SupportedProviderId): () => void {
@@ -253,11 +374,10 @@ export class ProviderConfigService extends Service {
               apiKeyEnv: spec.apiKeyEnv,
               modelEnv: spec.modelEnv,
               contextWindowEnv: spec.contextWindowEnv,
-              thinkingEnv: spec.thinkingEnv,
+              effort: this._effort,
               extraBody: spec.extraBody,
             },
             {
-              ...this.env,
               [spec.baseUrlEnv]: settings.baseUrl,
               [spec.apiKeyEnv]: settings.apiKey,
               [spec.modelEnv]: settings.model,
@@ -267,48 +387,91 @@ export class ProviderConfigService extends Service {
     return this.ctx.llm.setAdapter(id, adapter)
   }
 
-  private loadSaved(): SavedProvidersFile {
-    const raw = readJsonSafeSync(this.file)
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-      return { version: 1 }
+  private loadAll(): void {
+    const hasNewFiles = existsSync(this.authFile) || existsSync(this.settingsFile)
+    if (!hasNewFiles && existsSync(this.legacyFile)) {
+      this.migrateLegacyFile()
+      return
     }
-    const data = raw as Partial<SavedProvidersFile>
-    if (data.version !== 1) return { version: 1 }
-    const activeProvider =
-      typeof data.activeProvider === "string" && isSupportedProvider(data.activeProvider)
-        ? data.activeProvider
-        : undefined
-    const providers: Partial<Record<SupportedProviderId, SavedProviderEntry>> = {}
-    if (data.providers && typeof data.providers === "object") {
+
+    const authRaw = readJsonSafeSync(this.authFile) as Partial<AuthFile> | undefined
+    if (authRaw && typeof authRaw === "object" && authRaw.version === 1 && authRaw.providers) {
       for (const id of SUPPORTED_PROVIDER_IDS) {
-        const entry = (data.providers as Record<string, unknown>)[id]
-        if (!entry || typeof entry !== "object") continue
-        const candidate = entry as Record<string, unknown>
-        providers[id] = {
-          ...(typeof candidate.apiKey === "string" ? { apiKey: candidate.apiKey } : {}),
-          ...(typeof candidate.model === "string" ? { model: candidate.model } : {}),
-          ...(typeof candidate.baseUrl === "string" ? { baseUrl: candidate.baseUrl } : {}),
+        const key = authRaw.providers[id]?.apiKey
+        if (typeof key === "string") {
+          this.auth[id] = { apiKey: key.trim() }
         }
       }
     }
-    return { version: 1, activeProvider, providers }
+
+    const settingsRaw = readJsonSafeSync(this.settingsFile) as Partial<SettingsFile> | undefined
+    if (settingsRaw && typeof settingsRaw === "object" && settingsRaw.version === 1) {
+      if (typeof settingsRaw.defaultProvider === "string" && isSupportedProvider(settingsRaw.defaultProvider)) {
+        this.defaultProvider = settingsRaw.defaultProvider
+      }
+      if (typeof settingsRaw.defaultEffort === "string" && isReasoningEffort(settingsRaw.defaultEffort)) {
+        this.defaultEffort = settingsRaw.defaultEffort
+      }
+      if (settingsRaw.models && typeof settingsRaw.models === "object") {
+        for (const id of SUPPORTED_PROVIDER_IDS) {
+          const model = settingsRaw.models[id]
+          if (typeof model === "string" && model.trim()) {
+            this.defaultModels[id] = model.trim()
+            this.runtimeModels[id] = model.trim()
+          }
+        }
+      }
+    }
   }
 
-  private persist(): void {
-    const payload: SavedProvidersFile = {
-      version: 1,
-      activeProvider: this._activeProvider,
-      providers: this.saved,
+  /** 将旧版 providers.json 自动无损拆分迁移为 auth.json + settings.json。 */
+  private migrateLegacyFile(): void {
+    const raw = readJsonSafeSync(this.legacyFile) as Partial<LegacyProvidersFile> | undefined
+    if (!raw || typeof raw !== "object" || raw.version !== 1) return
+    if (typeof raw.activeProvider === "string" && isSupportedProvider(raw.activeProvider)) {
+      this.defaultProvider = raw.activeProvider
     }
-    writeJsonAtomicSync(this.file, payload)
-    // 保护包含 API Key 的配置文件，仅当前用户可读写。
+    if (raw.providers && typeof raw.providers === "object") {
+      for (const id of SUPPORTED_PROVIDER_IDS) {
+        const entry = raw.providers[id]
+        if (!entry || typeof entry !== "object") continue
+        if (typeof entry.apiKey === "string") {
+          this.auth[id] = { apiKey: entry.apiKey.trim() }
+        }
+        if (typeof entry.model === "string" && entry.model.trim()) {
+          this.defaultModels[id] = entry.model.trim()
+          this.runtimeModels[id] = entry.model.trim()
+        }
+      }
+    }
+    this.persistAuth()
+    this.persistSettings()
+  }
+
+  private persistAuth(): void {
+    const payload: AuthFile = {
+      version: 1,
+      providers: this.auth,
+    }
+    writeJsonAtomicSync(this.authFile, payload)
+    // 保护包含 API Key 的凭据文件，仅当前用户可读写。
     if (process.platform !== "win32") {
       try {
-        chmodSync(this.file, 0o600)
+        chmodSync(this.authFile, 0o600)
       } catch {
         // ignore chmod failures on restricted filesystems
       }
     }
+  }
+
+  private persistSettings(): void {
+    const payload: SettingsFile = {
+      version: 1,
+      ...(this.defaultProvider ? { defaultProvider: this.defaultProvider } : {}),
+      defaultEffort: this.defaultEffort,
+      models: this.defaultModels,
+    }
+    writeJsonAtomicSync(this.settingsFile, payload)
   }
 }
 

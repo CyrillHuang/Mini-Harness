@@ -1,8 +1,9 @@
 import { createLlmRequestError } from "./errors.js"
 
-/** 读取 SSE 数据帧；返回值仍是协议层的 data 字符串。 */
+/** 读取 SSE 数据帧；返回值仍是协议层的 data 字符串。每次收到原始字节块时调用 onActivity 重置空闲超时。 */
 export async function* parseSse(
   body: ReadableStream<Uint8Array> | null,
+  onActivity?: () => void,
 ): AsyncGenerator<string> {
   if (!body) {
     throw createLlmRequestError({
@@ -46,6 +47,7 @@ export async function* parseSse(
     while (!done) {
       const chunk = await reader.read()
       if (chunk.done) streamExhausted = true
+      else onActivity?.()
       buffer += decoder.decode(chunk.value ?? new Uint8Array(), {
         stream: !chunk.done,
       })

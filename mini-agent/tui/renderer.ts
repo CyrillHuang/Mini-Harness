@@ -1,11 +1,12 @@
 import type { SubagentTraceSnapshot } from "../subagents/types.js"
-import type { TuiState } from "./state.js"
-import { displayWidth, fitDisplayWidth, wrapLine, writeFrame } from "./terminal.js"
+import { thinkingToggleId, type TuiState } from "./state.js"
+import { displayWidth, fitDisplayWidth, layoutInputLines, wrapLine, writeFrame } from "./terminal.js"
 import type { TuiTheme } from "./theme.js"
 import type { Message, ToolCall, ToolResult } from "../types.js"
 
 const SUBAGENT_RESULT_PREVIEW_LINES = 4
 const SUBAGENT_ERROR_PREVIEW_LINES = 8
+const LIVE_THINKING_TAIL_LINES = 12
 
 /** 根据状态绘制内容区和固定底部操作栏。 */
 export class TuiRenderer {
@@ -13,6 +14,7 @@ export class TuiRenderer {
     messages: readonly Message[]
     pendingUserText: string
     pendingText: string
+    pendingReasoning: string
     running: boolean
     reason: TuiState["reason"]
     notice: string | undefined
@@ -42,21 +44,27 @@ export class TuiRenderer {
     const separator = this.theme.muted("─".repeat(Math.max(1, columns)))
 
     const slashMatches = state.activeSlashCommands()
+    const maxInputRows = Math.max(1, Math.min(8, Math.floor(totalRows / 2)))
+    const inputLayout = layoutInputLines(state.input, state.cursor, columns, maxInputRows)
     let footer: string[]
-    let inputRowOffset: number
+    let cursorRowOffset: number
+    let cursorColumn: number
 
     if (state.approval) {
       footer = [
-        this.theme.warning("Ctrl+E expand  Y + Enter allow once  N + Enter reject  Esc / Ctrl+C cancel"),
+        this.theme.warning(
+          fitDisplayWidth("Ctrl+E expand  Y + Enter allow once  N + Enter reject  Esc / Ctrl+C cancel", columns).trimEnd(),
+        ),
         separator,
         "> " + state.approvalInput,
         separator,
       ]
-      inputRowOffset = 3
+      cursorRowOffset = 3
+      cursorColumn = Math.min(columns, 3 + displayWidth(state.approvalInput))
     } else if (slashMatches.length > 0) {
       const selectedIdx = Math.max(0, Math.min(state.slashMenuIndex, slashMatches.length - 1))
       state.slashMenuIndex = selectedIdx
-      const maxMenuItems = Math.max(1, Math.min(8, totalRows - 6))
+      const maxMenuItems = Math.max(1, Math.min(8, totalRows - 5 - inputLayout.lines.length))
       const startIdx = Math.max(0, Math.min(selectedIdx, slashMatches.length - maxMenuItems))
       const visibleCmds = slashMatches.slice(startIdx, startIdx + maxMenuItems)
       const nameColWidth = Math.max(14, ...SLASH_NAME_WIDTHS(visibleCmds)) + 2
@@ -81,19 +89,23 @@ export class TuiRenderer {
 
       footer = [
         separator,
-        "> " + state.input,
+        ...inputLayout.lines,
         separator,
         ...menuLines,
       ]
-      inputRowOffset = 2
+      cursorRowOffset = 2 + inputLayout.cursorRow
+      cursorColumn = inputLayout.cursorCol
     } else {
       footer = [
-        this.theme.muted("Tab tools  Ctrl+E expand  Enter submit  Up/Down scroll  Ctrl+C cancel  Esc sessions  /help commands"),
+        this.theme.muted(
+          fitDisplayWidth("Tab tools  Ctrl+E expand  Enter submit  Up/Down scroll  Ctrl+C cancel  Esc sessions  /help commands", columns).trimEnd(),
+        ),
         separator,
-        "> " + state.input,
+        ...inputLayout.lines,
         separator,
       ]
-      inputRowOffset = 3
+      cursorRowOffset = 3 + inputLayout.cursorRow
+      cursorColumn = inputLayout.cursorCol
     }
 
     const height = Math.max(1, totalRows - footer.length)
@@ -103,14 +115,8 @@ export class TuiRenderer {
     const visible = lines.slice(start, start + height)
     while (visible.length < height) visible.push("")
 
-    const row = Math.max(1, height + inputRowOffset)
-    const column = Math.min(
-      columns,
-      3 + displayWidth(state.input.slice(0, state.cursor)),
-    )
-    const cursorControl = state.approval
-      ? `\x1b[${row};${Math.min(columns, 3 + displayWidth(state.approvalInput))}H\x1b[?25h`
-      : `\x1b[${row};${column}H\x1b[?25h`
+    const row = Math.max(1, height + cursorRowOffset)
+    const cursorControl = `\x1b[${row};${cursorColumn}H\x1b[?25h`
     writeFrame(this.write, [...visible, ...footer], cursorControl)
   }
 
@@ -126,6 +132,7 @@ export class TuiRenderer {
       && cached.messages === state.messages
       && cached.pendingUserText === state.pendingUserText
       && cached.pendingText === state.pendingText
+      && cached.pendingReasoning === state.pendingReasoning
       && cached.running === state.running
       && cached.reason === state.reason
       && cached.notice === state.notice
@@ -146,6 +153,7 @@ export class TuiRenderer {
       messages: state.messages,
       pendingUserText: state.pendingUserText,
       pendingText: state.pendingText,
+      pendingReasoning: state.pendingReasoning,
       running: state.running,
       reason: state.reason,
       notice: state.notice,
@@ -172,7 +180,8 @@ export class TuiRenderer {
     const blocks: string[][] = []
     let assistantBlock: string[] | undefined
     let assistantStarted = false
-    for (const message of state.messages) {
+    for (let messageIndex = 0; messageIndex < state.messages.length; messageIndex += 1) {
+      const message = state.messages[messageIndex]!
       if (message.role === "user") {
         blocks.push([
           this.theme.warning("user:"),
@@ -181,18 +190,36 @@ export class TuiRenderer {
         assistantBlock = undefined
         assistantStarted = false
       } else if (message.role === "assistant") {
+        const hasReasoning = Boolean(message.reasoning?.trim())
         const hasText = Boolean(message.text?.trim())
         const hasTools = Boolean(message.toolCalls?.length)
         const hasUsage = Boolean(message.usage)
-        if (!assistantStarted && (hasText || hasTools || hasUsage)) {
+        if (!assistantStarted && (hasReasoning || hasText || hasTools || hasUsage)) {
           assistantBlock = []
           blocks.push(assistantBlock)
-          if (hasText || hasTools) assistantBlock.push(this.theme.assistant("assistant:"))
+          if (hasReasoning || hasText || hasTools) assistantBlock.push(this.theme.assistant("assistant:"))
         }
-        if (hasText || hasTools || hasUsage) {
+        if (hasReasoning || hasText || hasTools || hasUsage) {
           assistantStarted = true
         }
         if (!assistantBlock) continue
+        if (hasReasoning && message.reasoning) {
+          const toggleId = thinkingToggleId(messageIndex)
+          const expanded = state.expandedTools.has(toggleId)
+          const focused = state.focusedToolId === toggleId
+          const trimmed = message.reasoning.trim()
+          const label = `${expanded ? "v" : ">"} thinking (${trimmed.length} chars)`
+          if (focused) {
+            const width = this.columns()
+            const padding = Math.max(0, width - displayWidth(label))
+            assistantBlock.push(this.theme.selected(this.theme.muted(label) + " ".repeat(padding)))
+          } else {
+            assistantBlock.push(this.theme.muted(label))
+          }
+          if (expanded) {
+            this.pushMutedIndented(assistantBlock, trimmed)
+          }
+        }
         if (hasText) assistantBlock.push(...this.wrapBlock(message.text))
         for (const call of message.toolCalls ?? []) {
           const result = resultByCall.get(call.id)
@@ -269,12 +296,21 @@ export class TuiRenderer {
       assistantBlock = undefined
       assistantStarted = false
     }
-    if (state.pendingText.trim()) {
+    const hasPendingReasoning = Boolean(state.pendingReasoning.trim())
+    const hasPendingText = Boolean(state.pendingText.trim())
+    if (hasPendingReasoning || hasPendingText) {
       if (!assistantStarted) {
         assistantBlock = [this.theme.assistant("assistant:")]
         blocks.push(assistantBlock)
+        assistantStarted = true
       }
-      assistantBlock?.push(...this.wrapBlock(state.pendingText))
+      if (hasPendingReasoning && assistantBlock) {
+        assistantBlock.push(this.theme.muted(`thinking... (${state.pendingReasoning.trim().length} chars)`))
+        this.pushMutedIndented(assistantBlock, state.pendingReasoning.trim(), LIVE_THINKING_TAIL_LINES)
+      }
+      if (hasPendingText && assistantBlock) {
+        assistantBlock.push(...this.wrapBlock(state.pendingText))
+      }
     }
     if (!state.running) {
       if (state.notice) blocks.push(this.wrapBlock(state.notice).map(this.theme.warning))
@@ -427,6 +463,26 @@ export class TuiRenderer {
     }
     if (result?.isError && !trace.error) {
       pushNested(result.text, this.theme.error)
+    }
+  }
+
+  private pushMutedIndented(target: string[], text: string, maxTailLines?: number): void {
+    const prefixRaw = "  │ "
+    const contentWidth = Math.max(1, this.columns() - displayWidth(prefixRaw))
+    const wrappedLines: string[] = []
+    for (const rawLine of text.split(/\r?\n/)) {
+      for (const wrapped of wrapLine(rawLine, contentWidth)) {
+        wrappedLines.push(wrapped)
+      }
+    }
+    const visible = maxTailLines && wrappedLines.length > maxTailLines
+      ? wrappedLines.slice(-maxTailLines)
+      : wrappedLines
+    if (maxTailLines && wrappedLines.length > maxTailLines) {
+      target.push(this.theme.muted(`  │ … (${wrappedLines.length - maxTailLines} earlier lines)`))
+    }
+    for (const line of visible) {
+      target.push(this.theme.muted(prefixRaw + line))
     }
   }
 

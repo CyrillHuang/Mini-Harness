@@ -60,21 +60,20 @@ flowchart TB
 - Node.js `>= 24`
 - pnpm
 
-### Setup
+### Setup & Run
 
 ```bash
 pnpm install
-cp .env.example .env
-# Edit .env with your API key and model configuration
+pnpm run mini-agent
 ```
 
-### Run
+Inside the TUI, configure your provider, API key, and model interactively (stored per-user in `<stateDir>/auth.json` with `0600` permissions and `<stateDir>/settings.json`, no `.env` required):
+
+- `/provider` — choose `qwen` or `deepseek` and enter/clear your API key
+- `/model` — fetch live models from the provider's `/models` endpoint and switch models
 
 ```bash
-# Start Terminal UI
-pnpm run mini-agent
-
-# Override provider via CLI flag
+# Temporarily override provider via CLI flag
 pnpm run mini-agent -- --provider deepseek
 pnpm run mini-agent -- --help
 ```

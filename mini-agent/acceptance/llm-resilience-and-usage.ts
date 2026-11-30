@@ -1,9 +1,13 @@
+import assert from "node:assert/strict"
 import {
   callOpenAICompatibleModel,
   createOpenAICompatibleAdapter,
+  createOpenAICompatibleRequest,
   parseOpenAIChunk,
+  streamOpenAICompatibleModel,
   toOpenAICompatibleDelta,
 } from "../llm/openai-compatible.js"
+import { PROVIDER_SPECS } from "../llm/providers.js"
 import type { LlmRequestError } from "../llm/errors.js"
 
 const originalFetch = globalThis.fetch
@@ -90,6 +94,102 @@ try {
   if (attempts !== 3 || reply.text !== "recovered after retry" || reply.usage?.cachedInputTokens !== 8) {
     throw new Error(`retry adapter failed: attempts=${attempts}, reply=${JSON.stringify(reply)}`)
   }
+
+  // 4. Wire-layer reasoning_content passback: keep in current user turn, strip in previous turns
+  const wireReq = createOpenAICompatibleRequest(
+    "deepseek-chat",
+    [
+      { role: "user", text: "Turn 1 question" },
+      { role: "assistant", text: "Turn 1 answer", reasoning: "Turn 1 secret thought" },
+      { role: "user", text: "Turn 2 question" },
+      {
+        role: "assistant",
+        text: "",
+        reasoning: "Turn 2 tool-call thought",
+        toolCalls: [{ id: "tc-1", name: "read", arguments: "{\"path\":\"a.ts\"}" }],
+      },
+      { role: "tool", toolCallId: "tc-1", text: "file content", isError: false },
+    ],
+    [],
+  )
+  const turn1Assistant = wireReq.messages[1] as Record<string, unknown>
+  const turn2Assistant = wireReq.messages[3] as Record<string, unknown>
+  assert.equal("reasoning_content" in turn1Assistant, false, "completed earlier turn must strip reasoning_content")
+  assert.equal(turn2Assistant.reasoning_content, "Turn 2 tool-call thought", "current user turn must preserve reasoning_content")
+
+  // 5. DeepSeek & Qwen effort payload mappings
+  assert.deepEqual(PROVIDER_SPECS.deepseek.extraBody("off"), { thinking: { type: "disabled" } })
+  assert.deepEqual(PROVIDER_SPECS.deepseek.extraBody("high"), {
+    thinking: { type: "enabled" },
+    reasoning_effort: "high",
+  })
+  assert.deepEqual(PROVIDER_SPECS.deepseek.extraBody("max"), {
+    thinking: { type: "enabled" },
+    reasoning_effort: "max",
+  })
+  assert.deepEqual(PROVIDER_SPECS.qwen.extraBody("off"), { enable_thinking: false })
+  assert.deepEqual(PROVIDER_SPECS.qwen.extraBody("low"), { enable_thinking: true, thinking_budget: 2048 })
+  assert.deepEqual(PROVIDER_SPECS.qwen.extraBody("high"), { enable_thinking: true, thinking_budget: 8192 })
+  assert.deepEqual(PROVIDER_SPECS.qwen.extraBody("max"), { enable_thinking: true })
+
+  // 6. Streaming uses idle timeout (resets per chunk so long thinking does not time out)
+  const encoder = new TextEncoder()
+  globalThis.fetch = async (_url, init) => {
+    const reqSignal = init?.signal as AbortSignal | undefined
+    const body = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const frames = [
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: "think-1" } }] })}\n\n`,
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: "think-2" } }] })}\n\n`,
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "done" }, finish_reason: "stop" }] })}\n\n`,
+          "data: [DONE]\n\n",
+        ]
+        for (const frame of frames) {
+          await new Promise((r) => setTimeout(r, 40))
+          if (reqSignal?.aborted) {
+            controller.error(reqSignal.reason)
+            return
+          }
+          controller.enqueue(encoder.encode(frame))
+        }
+        controller.close()
+      },
+    })
+    return new Response(body, { status: 200 })
+  }
+  const collected: string[] = []
+  // Total duration ~160ms > timeoutMs(90ms), must succeed because each chunk arrives within 40ms
+  for await (const chunk of streamOpenAICompatibleModel(
+    { baseUrl: "https://x.invalid", apiKey: "k", timeoutMs: 90 },
+    { model: "m", messages: [] },
+  )) {
+    const d = toOpenAICompatibleDelta(chunk)
+    if (d?.reasoning) collected.push(d.reasoning)
+    if (d?.text) collected.push(d.text)
+  }
+  assert.deepEqual(collected, ["think-1", "think-2", "done"])
+
+  // Truly stalled stream with no chunks past idle timeout must fail with NETWORK timeout
+  globalThis.fetch = async (_url, init) => {
+    const reqSignal = init?.signal as AbortSignal | undefined
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        reqSignal?.addEventListener("abort", () => controller.error(reqSignal.reason), { once: true })
+      },
+    })
+    return new Response(body, { status: 200 })
+  }
+  await assert.rejects(
+    async () => {
+      for await (const _chunk of streamOpenAICompatibleModel(
+        { baseUrl: "https://x.invalid", apiKey: "k", timeoutMs: 50 },
+        { model: "m", messages: [] },
+      )) {
+        // never yields
+      }
+    },
+    /timed out/,
+  )
 
   console.log("llm resilience and usage acceptance passed")
 } finally {

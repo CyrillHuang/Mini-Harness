@@ -2,7 +2,7 @@ import { emitKeypressEvents } from "node:readline"
 import { homedir } from "node:os"
 import { stdin as input, stdout as output } from "node:process"
 import { Service, type Context } from "@deepseek-ai/cordis"
-import { isSupportedProvider } from "./llm/providers.js"
+import { isReasoningEffort, isSupportedProvider } from "./llm/providers.js"
 import { syncSystemPromptSections } from "./prompt/system-prompt.js"
 import { agentStateDir } from "./session/storage-path.js"
 import { createTokenMeter } from "./session/token-meter.js"
@@ -11,7 +11,13 @@ import { ProviderPicker } from "./tui/provider-picker.js"
 import { ResumePicker } from "./tui/resume-picker.js"
 import { TuiRenderer } from "./tui/renderer.js"
 import { TuiState } from "./tui/state.js"
-import { isMouseSequence } from "./tui/terminal.js"
+import {
+  CsiReassembler,
+  isMouseSequence,
+  isNewlineKey,
+  normalizeKeypress,
+  type KeypressInfo,
+} from "./tui/terminal.js"
 import { createTuiTheme } from "./tui/theme.js"
 import { SessionPicker } from "./tui/session-picker.js"
 import { WorkspacePicker } from "./tui/workspace-picker.js"
@@ -190,6 +196,7 @@ export class TuiPlugin extends Service {
           const summaries = await this.ctx.sessions.list(workspace.path)
           const choice = await this.sessionPicker.pick(workspace.path, summaries, stop.signal)
           if (!choice) break
+          const isExistingSession = choice.kind === "open" || choice.kind === "rename"
           if (choice.kind === "open") {
             await this.ctx.sessions.restore(choice.id)
           } else if (choice.kind === "rename") {
@@ -202,6 +209,7 @@ export class TuiPlugin extends Service {
             })
             this.ctx.sessions.select(session.sessionId)
           }
+          this.syncSessionModel(isExistingSession)
           const recoveryNotice = this.ctx.agent.session.consumeRecoveryNotice()
           this.state.resetSession()
           this.state.setNotice(recoveryNotice)
@@ -215,7 +223,7 @@ export class TuiPlugin extends Service {
       process.off("SIGINT", onSignal)
       if (input.isTTY) input.setRawMode(false)
       input.pause()
-      if (output.isTTY) output.write("\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?25h")
+      if (output.isTTY) output.write("\x1b[<u\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?25h")
       if (alternateScreen) output.write("\x1b[?1049l")
     }
   }
@@ -229,16 +237,74 @@ export class TuiPlugin extends Service {
     emitKeypressEvents(input)
     input.setRawMode(true)
     input.resume()
+    // 启用 Kitty 键盘协议（区分 Shift+Enter）与 Bracketed Paste（多行粘贴不误触发提交）。
+    if (output.isTTY) output.write("\x1b[>1u\x1b[?2004h")
     this.interactive = true
     this.syncState()
     this.state.restoreApprovalDecisions(this.ctx.agent.session.approvalDecisions())
     this.renderer.render(this.state)
 
+    const csiReassembler = new CsiReassembler()
+    let inPaste = false
+    let pasteBuffer = ""
+    let pasteSawCr = false
+
     const onKeypress = (
-      text: string | undefined,
-      key: { name?: string; ctrl?: boolean; shift?: boolean; sequence?: string },
+      rawText: string | undefined,
+      rawKey: KeypressInfo,
     ) => {
-      if (isMouseSequence(text, key.sequence)) return
+      const assembled = csiReassembler.feed(rawText, rawKey)
+      if (!assembled) return
+
+      // 处理 Bracketed Paste：\x1b[200~ ... \x1b[201~ 内的所有换行一律保留为多行文本，不触发提交。
+      if (assembled.key.name === "paste-start" || assembled.key.sequence === "\x1b[200~") {
+        inPaste = true
+        pasteBuffer = ""
+        pasteSawCr = false
+        return
+      }
+      if (assembled.key.name === "paste-end" || assembled.key.sequence === "\x1b[201~") {
+        inPaste = false
+        const pasted = pasteBuffer
+        pasteBuffer = ""
+        pasteSawCr = false
+        if (pasted && !this.state.running && this.approvalQueue.length === 0) {
+          this.state.insert(pasted)
+          this.renderer.render(this.state)
+        }
+        return
+      }
+      if (inPaste) {
+        const seq = assembled.key.sequence ?? assembled.text ?? ""
+        if (seq === "\r" || assembled.key.name === "return") {
+          pasteBuffer += "\n"
+          pasteSawCr = true
+          return
+        }
+        if (seq === "\n" || assembled.key.name === "enter") {
+          if (pasteSawCr) {
+            pasteSawCr = false
+            return
+          }
+          pasteBuffer += "\n"
+          return
+        }
+        pasteSawCr = false
+        if (seq === "\t" || assembled.key.name === "tab") {
+          pasteBuffer += "  "
+          return
+        }
+        const chunk = assembled.text ?? (seq.startsWith("\x1b") ? "" : seq)
+        if (chunk) {
+          pasteBuffer += chunk.replace(/\r\n?/g, "\n").replace(/\t/g, "  ")
+        }
+        return
+      }
+
+      if (isMouseSequence(assembled.text, assembled.key.sequence)) return
+      const normalized = normalizeKeypress(assembled.text, assembled.key)
+      if (!normalized) return
+      const { text, key } = normalized
       if (key.ctrl && key.name === "c") {
         if (this.approvalQueue.length > 0) {
           this.resolveCurrentApproval("cancelled")
@@ -295,7 +361,7 @@ export class TuiPlugin extends Service {
           this.renderer.render(this.state)
           return
         }
-        if (key.name === "return") {
+        if (key.name === "return" && !isNewlineKey(key)) {
           const picked = this.state.selectedSlashCommand()
           if (picked) {
             // 如果用户只打了前缀（例如 /re）且命令需要参数，先补全成 "/rename " 方便直接输入参数；
@@ -328,7 +394,9 @@ export class TuiPlugin extends Service {
       else if (key.name === "right") this.state.moveCursor(1)
       else if (key.name === "backspace") this.state.backspace()
       else if (key.name === "delete") this.state.delete()
-      else if (key.name === "return") {
+      else if (isNewlineKey(key)) {
+        if (!this.state.running) this.state.insert("\n")
+      } else if (key.name === "return") {
         if (!this.state.running) {
           const command = this.state.clearInput().trim()
           if (command === "/exit") interactionStop.abort()
@@ -342,7 +410,7 @@ export class TuiPlugin extends Service {
           action = "back"
           interactionStop.abort()
         }
-      } else if (text && !key.ctrl) {
+      } else if (text && !key.ctrl && !key.meta) {
         this.state.insert(text)
       }
       this.renderer.render(this.state)
@@ -354,12 +422,18 @@ export class TuiPlugin extends Service {
     this.runOverlay = async <T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> => {
       input.off("keypress", onKeypress)
       output.off("resize", onResize)
+      csiReassembler.reset()
+      inPaste = false
+      pasteBuffer = ""
+      pasteSawCr = false
+      if (output.isTTY) output.write("\x1b[<u\x1b[?2004l")
       try {
         return await fn(interactionStop.signal)
       } finally {
         if (!interactionStop.signal.aborted && input.isTTY) {
           input.setRawMode(true)
           input.resume()
+          if (output.isTTY) output.write("\x1b[>1u\x1b[?2004h")
           input.on("keypress", onKeypress)
           output.on("resize", onResize)
           this.renderer.render(this.state)
@@ -375,6 +449,7 @@ export class TuiPlugin extends Service {
       this.runOverlay = undefined
       this.cancelAllApprovals("cancelled")
       this.interactive = false
+      if (output.isTTY) output.write("\x1b[<u\x1b[?2004l")
       input.off("keypress", onKeypress)
       output.off("resize", onResize)
       stop.signal.removeEventListener("abort", abortInteraction)
@@ -421,8 +496,21 @@ export class TuiPlugin extends Service {
     this.state.clearApproval()
   }
 
+  private syncSessionModel(isExistingSession: boolean) {
+    const session = this.ctx.agent.session
+    const applied = isExistingSession
+      ? this.ctx.providers.applySessionModel(session.modelConfig())
+      : { restored: false, status: this.ctx.providers.restoreDefault() }
+    this.ctx.agent.setProvider(applied.status.id)
+    return applied
+  }
+
   private async submit(userText: string): Promise<void> {
     this.state.setNotice(undefined)
+    const active = this.ctx.providers.getProvider(this.ctx.providers.activeProvider)
+    if (active.hasApiKey) {
+      await this.ctx.agent.session.recordModel(active.id, active.model || undefined, active.effort)
+    }
     this.state.begin(userText, this.ctx.agent.session.entries())
     this.renderer.render(this.state)
     try {
@@ -443,25 +531,27 @@ export class TuiPlugin extends Service {
   }
 
   private moveToolFocus(direction: 1 | -1): void {
-    const calls = this.toolCalls()
-    if (calls.length === 0) return
-    const current = calls.findIndex((call) => call.id === this.state.focusedToolId)
+    const ids = this.state.expandableIds()
+    if (ids.length === 0) return
+    const current = ids.indexOf(this.state.focusedToolId ?? "")
     const index = current < 0
-      ? (direction > 0 ? 0 : calls.length - 1)
-      : (current + direction + calls.length) % calls.length
-    this.state.focusedToolId = calls[index]?.id
+      ? (direction > 0 ? 0 : ids.length - 1)
+      : (current + direction + ids.length) % ids.length
+    this.state.focusedToolId = ids[index]
     this.renderer.render(this.state)
   }
 
   private toggleFocusedTool(): void {
-    const calls = this.toolCalls()
-    const call = calls.find((item) => item.id === this.state.focusedToolId)
-      ?? calls.at(-1)
-    if (!call) return
-    this.state.focusedToolId = call.id
-    this.state.toggleTool(call.id)
+    const ids = this.state.expandableIds()
+    const targetId = (this.state.focusedToolId && ids.includes(this.state.focusedToolId))
+      ? this.state.focusedToolId
+      : ids.at(-1)
+    if (!targetId) return
+    this.state.focusedToolId = targetId
+    this.state.toggleTool(targetId)
     this.renderer.render(this.state)
-    void this.loadSubagentTraceIfNeeded(call)
+    const call = this.toolCalls().find((item) => item.id === targetId)
+    if (call) void this.loadSubagentTraceIfNeeded(call)
   }
 
   /** 审批中的 call 可能属于隔离的子 Agent；此时回退到外层 delegate。 */
@@ -580,7 +670,7 @@ export class TuiPlugin extends Service {
       let modelLabel = provider
       try {
         const info = this.ctx.llm.modelInfo(provider)
-        modelLabel = `${info.provider} / ${info.model}${info.contextWindow ? ` (ctx ${info.contextWindow})` : ""}`
+        modelLabel = `${info.provider} / ${info.model}  [effort: ${this.ctx.providers.effort}]${info.contextWindow ? ` (ctx ${info.contextWindow})` : ""}`
       } catch {
         // ignore missing adapter info
       }
@@ -642,6 +732,11 @@ export class TuiPlugin extends Service {
 
     if (name === "/model") {
       await this.handleModelCommand(arg)
+      return
+    }
+
+    if (name === "/effort") {
+      await this.handleEffortCommand(arg)
       return
     }
 
@@ -748,6 +843,7 @@ export class TuiPlugin extends Service {
       }
       const updated = this.ctx.providers.selectProvider(target)
       this.ctx.agent.setProvider(updated.id)
+      await this.ctx.agent.session.recordModel(updated.id, updated.model || undefined, updated.effort)
       const modelHint = updated.model
         ? `Model: ${updated.model}`
         : "Model: (not selected — run /model to fetch & pick a model)"
@@ -776,6 +872,7 @@ export class TuiPlugin extends Service {
     }
     const updated = this.ctx.providers.selectProvider(picked.providerId)
     this.ctx.agent.setProvider(updated.id)
+    await this.ctx.agent.session.recordModel(updated.id, updated.model || undefined, updated.effort)
     const modelHint = updated.model
       ? `Model: ${updated.model}`
       : "Model: (not selected — run /model to fetch & pick a model)"
@@ -797,6 +894,7 @@ export class TuiPlugin extends Service {
 
     if (arg) {
       const updated = this.ctx.providers.setModel(arg)
+      await this.ctx.agent.session.recordModel(updated.id, updated.model || undefined, updated.effort)
       this.state.setNotice(`Model switched to ${updated.model} (${updated.id})`)
       this.renderer.render(this.state)
       return
@@ -827,7 +925,34 @@ export class TuiPlugin extends Service {
     )
     if (!pickedModel) return
     const updated = this.ctx.providers.setModel(pickedModel)
+    await this.ctx.agent.session.recordModel(updated.id, updated.model || undefined, updated.effort)
     this.state.setNotice(`Model switched to ${updated.model} (${updated.id})`)
+    this.renderer.render(this.state)
+  }
+
+  private async handleEffortCommand(arg: string): Promise<void> {
+    if (arg) {
+      const normalized = arg.trim().toLowerCase()
+      if (!isReasoningEffort(normalized)) {
+        this.state.setNotice(`Unsupported effort: ${arg}\nSupported levels: off, low, high, max`)
+        this.renderer.render(this.state)
+        return
+      }
+      const updated = this.ctx.providers.setEffort(normalized)
+      await this.ctx.agent.session.recordModel(updated.id, updated.model || undefined, updated.effort)
+      this.state.setNotice(`Reasoning effort set to: ${updated.effort}`)
+      this.renderer.render(this.state)
+      return
+    }
+
+    if (!this.runOverlay) return
+    const picked = await this.runOverlay((signal) =>
+      this.providerPicker.pickEffort(this.ctx.providers.effort, signal),
+    )
+    if (!picked) return
+    const updated = this.ctx.providers.setEffort(picked)
+    await this.ctx.agent.session.recordModel(updated.id, updated.model || undefined, updated.effort)
+    this.state.setNotice(`Reasoning effort set to: ${updated.effort}`)
     this.renderer.render(this.state)
   }
 
@@ -866,6 +991,7 @@ export class TuiPlugin extends Service {
     )
 
     if (!choice) return
+    const isExistingSession = choice.kind === "open"
     if (choice.kind === "open") {
       await this.ctx.sessions.restore(choice.id)
     } else {
@@ -877,13 +1003,17 @@ export class TuiPlugin extends Service {
       this.ctx.sessions.select(session.sessionId)
     }
 
+    const applied = this.syncSessionModel(isExistingSession)
     const session = this.ctx.agent.session
     const recoveryNotice = session.consumeRecoveryNotice()
     this.state.resetSession()
     this.state.restoreApprovalDecisions(session.approvalDecisions())
     this.syncState()
+    const modelTag = applied.status.model
+      ? `${applied.status.id} / ${applied.status.model}  [effort: ${applied.status.effort}]`
+      : `${applied.status.id}  [effort: ${applied.status.effort}]`
     this.state.setNotice(
-      recoveryNotice ?? `Switched to: ${session.sessionName}  (${session.cwd})`,
+      recoveryNotice ?? `Switched to: ${session.sessionName}  (${session.cwd})\nModel: ${modelTag}`,
     )
     this.renderer.render(this.state)
   }

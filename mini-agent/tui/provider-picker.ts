@@ -1,6 +1,11 @@
 import { emitKeypressEvents } from "node:readline"
 import { stdin as input, stdout as output } from "node:process"
-import type { ProviderStatus, SupportedProviderId } from "../llm/providers.js"
+import {
+  REASONING_EFFORTS,
+  type ProviderStatus,
+  type ReasoningEffort,
+  type SupportedProviderId,
+} from "../llm/providers.js"
 import {
   displayWidth,
   fitDisplayWidth,
@@ -306,6 +311,87 @@ export class ProviderPicker {
           11 + displayWidth(filter.slice(0, filterCursor)),
         )
         writeFrame(this.write, lines, `\x1b[3;${column}H\x1b[?25h`)
+      }
+
+      input.on("keypress", onKeypress)
+      output.on("resize", render)
+      signal.addEventListener("abort", onAbort, { once: true })
+      render()
+    })
+  }
+
+  async pickEffort(
+    current: ReasoningEffort,
+    signal: AbortSignal,
+  ): Promise<ReasoningEffort | undefined> {
+    if (!input.isTTY) return undefined
+
+    const descriptions: Record<ReasoningEffort, string> = {
+      off: "Disable thinking mode for fastest responses",
+      low: "Light thinking for quick tasks and simple edits",
+      high: "Default balanced deep thinking (recommended)",
+      max: "Maximum reasoning depth for hard problems",
+    }
+    let selected = Math.max(0, REASONING_EFFORTS.indexOf(current))
+
+    emitKeypressEvents(input)
+    input.setRawMode(true)
+    input.resume()
+
+    return await new Promise<ReasoningEffort | undefined>((resolve) => {
+      let settled = false
+      const finish = (value: ReasoningEffort | undefined) => {
+        if (settled) return
+        settled = true
+        input.off("keypress", onKeypress)
+        output.off("resize", render)
+        signal.removeEventListener("abort", onAbort)
+        input.setRawMode(false)
+        this.write("\x1b[?25h")
+        resolve(value)
+      }
+      const onAbort = () => finish(undefined)
+
+      const onKeypress = (
+        text: string | undefined,
+        key: { name?: string; ctrl?: boolean; sequence?: string },
+      ) => {
+        if (isMouseSequence(text, key.sequence)) return
+        if (key.name === "escape" || (key.ctrl && key.name === "c")) {
+          finish(undefined)
+          return
+        }
+        if (key.name === "up" || key.name === "k") {
+          selected = (selected - 1 + REASONING_EFFORTS.length) % REASONING_EFFORTS.length
+        } else if (key.name === "down" || key.name === "j") {
+          selected = (selected + 1) % REASONING_EFFORTS.length
+        } else if (key.name === "return") {
+          finish(REASONING_EFFORTS[selected])
+          return
+        }
+        render()
+      }
+
+      const render = () => {
+        if (settled) return
+        const lines = [
+          "",
+          this.theme.assistant("  Reasoning Effort"),
+          this.theme.muted("  Controls thinking depth for DeepSeek (reasoning_effort) and Qwen (thinking_budget)."),
+          "",
+          ...REASONING_EFFORTS.map((level, idx) => {
+            const isSelected = idx === selected
+            const marker = isSelected ? ">" : " "
+            const activeTag = level === current ? " [active]" : ""
+            const label = `${level}${activeTag}`.padEnd(16, " ")
+            const row = `  ${marker} ${label}${descriptions[level]}`
+            const fitted = fitDisplayWidth(row, this.columns())
+            return isSelected ? this.theme.selected(fitted) : fitted
+          }),
+          "",
+          this.theme.muted("  Up/Down move  Enter select  Esc back"),
+        ]
+        writeFrame(this.write, lines, "\x1b[?25l")
       }
 
       input.on("keypress", onKeypress)
