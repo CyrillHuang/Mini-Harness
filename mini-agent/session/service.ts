@@ -1,11 +1,17 @@
 import { existsSync, unlinkSync } from "node:fs"
-import { join } from "node:path"
+import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { randomUUID } from "node:crypto"
 import { Service, type Context } from "@deepseek-ai/cordis"
 import { readJsonSafeSync, writeJsonAtomicSync } from "../core/fs-atomic.js"
 import { Session } from "./session.js"
 import { SessionStore } from "./store.js"
-import { agentStateDir, sessionPath } from "./storage-path.js"
+import {
+  agentStateDir,
+  sessionPath,
+  sessionsDir,
+  validateSessionId,
+  workspaceSessionPath,
+} from "./storage-path.js"
 import { SessionCatalog, type SessionSummary } from "./catalog.js"
 import type { SessionLineage } from "../subagents/types.js"
 
@@ -54,7 +60,7 @@ export class SessionPlugin extends Service {
     this.deletionFile = join(stateDir, "pending-session-deletion.json")
 
     this.archived = loadArchivedMap(this.archiveFile)
-    const pendingDeletions = loadPendingDeletionIds(this.deletionFile)
+    const pendingDeletions = loadPendingDeletions(this.deletionFile)
     if (pendingDeletions) {
       this.finishDeletion(pendingDeletions)
     }
@@ -82,13 +88,17 @@ export class SessionPlugin extends Service {
     }, "approval decisions")
   }
 
-  /** 创建一个绑定到工作区的新 Session。 */
+  /** 创建一个绑定到工作区的新 Session（按项目子目录存放）。 */
   create(options: SessionCreateOptions): Session {
     this.assertOpen()
 
     const id = options.id ?? `session-${randomUUID()}`
-    const targetPath = sessionPath(id)
-    if (this.records.has(id) || existsSync(targetPath)) {
+    const targetPath = workspaceSessionPath(options.cwd, id)
+    if (
+      this.records.has(id) ||
+      existsSync(targetPath) ||
+      existsSync(sessionPath(id))
+    ) {
       throw new Error(`Session already exists: ${id}`)
     }
 
@@ -312,19 +322,27 @@ export class SessionPlugin extends Service {
       )
   }
 
-  private finishDeletion(ids: string[]): void {
-    const paths = ids.map((id) => sessionPath(id)) // Validate all IDs before touching files.
-    for (const path of paths) {
+  private finishDeletion(items: PendingDeletionItem[]): void {
+    const root = resolve(sessionsDir())
+    for (const item of items) {
+      validateSessionId(item.id)
+      const target = resolve(item.filePath)
+      const rel = relative(root, target)
+      if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+        throw new Error(`Deletion target outside sessions directory: ${item.filePath}`)
+      }
+    }
+    for (const item of items) {
       try {
-        unlinkSync(path)
+        unlinkSync(item.filePath)
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
       }
     }
     const next = { ...this.archived }
-    for (const id of ids) {
-      delete next[id]
-      this.records.delete(id)
+    for (const item of items) {
+      delete next[item.id]
+      this.records.delete(item.id)
     }
     writeJsonAtomicSync(this.archiveFile, next)
     this.archived = next
@@ -343,20 +361,31 @@ export class SessionPlugin extends Service {
     }
     this.deletionRunning = true
     try {
-      const ids = new Set<string>([id])
-      for (const parent of ids) {
-        for (const child of await this.catalog.listChildren(parent)) ids.add(child.id)
-        for (const { session } of this.records.values()) {
-          if (session.parentSession === parent) ids.add(session.sessionId)
+      const targetFiles = new Map<string, string>()
+      const rootSummary = await this.catalog.get(id)
+      const rootRecord = this.records.get(id)
+      targetFiles.set(id, rootRecord?.store.filePath ?? rootSummary?.filePath ?? sessionPath(id))
+
+      for (const parent of targetFiles.keys()) {
+        for (const child of await this.catalog.listChildren(parent)) {
+          targetFiles.set(child.id, child.filePath)
+        }
+        for (const { session, store } of this.records.values()) {
+          if (session.parentSession === parent) {
+            targetFiles.set(session.sessionId, store.filePath)
+          }
         }
       }
-      for (const key of ids) sessionPath(key)
-      for (const key of ids) this.deleting.add(key)
 
-      for (const key of ids) await this.records.get(key)?.store.close()
-      writeJsonAtomicSync(this.deletionFile, [...ids])
-      this.finishDeletion([...ids])
-      if (this.currentSession && ids.has(this.currentSession.sessionId)) {
+      const items: PendingDeletionItem[] = [...targetFiles.entries()].map(
+        ([sessionId, filePath]) => ({ id: validateSessionId(sessionId), filePath }),
+      )
+      for (const item of items) this.deleting.add(item.id)
+
+      for (const item of items) await this.records.get(item.id)?.store.close()
+      writeJsonAtomicSync(this.deletionFile, items)
+      this.finishDeletion(items)
+      if (this.currentSession && targetFiles.has(this.currentSession.sessionId)) {
         this.currentSession = undefined
       }
       await this.catalog.list() // Reconcile removed files with the persisted index.
@@ -373,7 +402,7 @@ export class SessionPlugin extends Service {
   setArchived(id: string, archived: boolean): void {
     this.assertOpen()
     if (this.deleting.has(id)) throw new Error("Session is being deleted")
-    if (!this.records.has(id) && !existsSync(sessionPath(id))) {
+    if (!this.records.has(id) && !this.catalog.has(id) && !existsSync(sessionPath(id))) {
       throw new Error("Unknown session")
     }
     const next = { ...this.archived }
@@ -416,8 +445,29 @@ function loadArchivedMap(filePath: string): Record<string, number> {
   return result
 }
 
-function loadPendingDeletionIds(filePath: string): string[] | undefined {
+type PendingDeletionItem = {
+  id: string
+  filePath: string
+}
+
+function loadPendingDeletions(filePath: string): PendingDeletionItem[] | undefined {
   const raw = readJsonSafeSync(filePath)
   if (!Array.isArray(raw)) return undefined
-  return raw.filter((item): item is string => typeof item === "string" && item.length > 0)
+  const items: PendingDeletionItem[] = []
+  for (const item of raw) {
+    if (typeof item === "string" && item.length > 0) {
+      items.push({ id: item, filePath: sessionPath(item) })
+    } else if (
+      item &&
+      typeof item === "object" &&
+      typeof (item as PendingDeletionItem).id === "string" &&
+      typeof (item as PendingDeletionItem).filePath === "string"
+    ) {
+      items.push({
+        id: (item as PendingDeletionItem).id,
+        filePath: (item as PendingDeletionItem).filePath,
+      })
+    }
+  }
+  return items
 }

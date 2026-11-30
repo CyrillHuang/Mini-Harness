@@ -56,7 +56,7 @@ export class SubagentService extends Service {
 
   constructor(ctx: Context, options: SubagentServiceOptions = {}) {
     super(ctx, "subagents")
-    this.maxDepth = positiveInteger(options.maxDepth ?? 3, "maxDepth")
+    this.maxDepth = positiveInteger(options.maxDepth ?? 1, "maxDepth")
     ctx.effect(() => () => this.close(), "subagent runs")
   }
 
@@ -111,7 +111,10 @@ export class SubagentService extends Service {
     let removeControllerAbort = () => {}
     try {
       const isolated = isolateAgentRuntime(parent)
-      runtime = await installAgentRuntime(isolated, { ...parent.agent.options })
+      runtime = await installAgentRuntime(isolated, {
+        ...parent.agent.options,
+        enableDelegation: lineage.delegationDepth < this.maxDepth,
+      })
       const child = runtime.context
 
       // 子 Agent 通过 parentApproval.ask 转发审批到父级 UI，

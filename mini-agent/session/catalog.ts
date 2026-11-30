@@ -6,6 +6,7 @@ import {
   sessionCatalogPath,
   sessionPath,
   sessionsDir,
+  workspaceSessionPath,
 } from "./storage-path.js"
 
 export type SessionSummary = Readonly<{
@@ -59,6 +60,11 @@ export class SessionCatalog {
       .sort((left, right) =>
         right.updatedAt - left.updatedAt || left.id.localeCompare(right.id),
       )
+  }
+
+  /** 同步检查某个 Session ID 是否已在当前内存索引中。 */
+  has(sessionId: string): boolean {
+    return this.records.has(sessionId)
   }
 
   /** 获取指定 Session 的磁盘摘要。 */
@@ -174,9 +180,30 @@ export class SessionCatalog {
 
     const seenPaths = new Set<string>()
     const summaries: SessionSummary[] = []
-    for (const file of files) {
-      if (!file.isFile() || !file.name.endsWith(".jsonl")) continue
-      const fullPath = resolve(this.directory, file.name)
+    const jsonlFiles: string[] = []
+
+    for (const entry of files) {
+      const fullPath = resolve(this.directory, entry.name)
+      if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+        // 兼容旧版平铺在 sessions/ 下的会话文件。
+        jsonlFiles.push(fullPath)
+      } else if (entry.isDirectory()) {
+        // 读取按项目分目录存放的 sessions/<project-bucket>/*.jsonl。
+        let nested
+        try {
+          nested = await readdir(fullPath, { withFileTypes: true })
+        } catch {
+          continue
+        }
+        for (const child of nested) {
+          if (child.isFile() && child.name.endsWith(".jsonl")) {
+            jsonlFiles.push(resolve(fullPath, child.name))
+          }
+        }
+      }
+    }
+
+    for (const fullPath of jsonlFiles) {
       seenPaths.add(fullPath)
       const summary = await this.readSummaryCached(fullPath)
       if (summary) summaries.push(summary)
@@ -279,13 +306,19 @@ async function readSummary(
     !Number.isSafeInteger(time)
   ) return undefined
 
-  let expectedPath: string
+  let expectedWorkspacePath: string
+  let expectedLegacyPath: string
   try {
-    expectedPath = sessionPath(data.sessionId, env)
+    expectedWorkspacePath = workspaceSessionPath(data.cwd, data.sessionId, env)
+    expectedLegacyPath = sessionPath(data.sessionId, env)
   } catch {
     return undefined
   }
-  if (resolve(filePath) !== resolve(expectedPath)) return undefined
+  const actualPath = resolve(filePath)
+  if (
+    actualPath !== resolve(expectedWorkspacePath) &&
+    actualPath !== resolve(expectedLegacyPath)
+  ) return undefined
 
   let sessionName = data.sessionName
   let lastEventTime = time

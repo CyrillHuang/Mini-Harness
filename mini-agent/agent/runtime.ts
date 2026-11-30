@@ -37,14 +37,20 @@ export function isolateAgentRuntime(
   return child
 }
 
+export type InstallAgentRuntimeOptions = AgentOptions & {
+  /** 是否注册 delegate 子 Agent 工具；达到嵌套深度上限时由 SubagentService 关闭。 */
+  enableDelegation?: boolean
+}
+
 /**
  * 安装一次 Agent 运行所需的私有能力。
  * LLM provider 和 workspace 属于上层共享能力，不在这里重复安装。
  */
 export async function installAgentRuntime(
   ctx: Context,
-  options: AgentOptions,
+  options: InstallAgentRuntimeOptions,
 ): Promise<InstalledAgentRuntime> {
+  const { enableDelegation = true, ...agentOptions } = options
   const fibers: Fiber[] = []
   const install = async (fiber: Fiber & PromiseLike<Fiber>): Promise<void> => {
     fibers.push(fiber)
@@ -60,9 +66,11 @@ export async function installAgentRuntime(
     await install(ctx.plugin(workspaceGuardPlugin))
     await install(ctx.plugin(JobService))
     await install(ctx.plugin(basicToolsPlugin))
-    await install(ctx.plugin(AgentPlugin, options))
+    await install(ctx.plugin(AgentPlugin, agentOptions))
     await install(ctx.plugin(jobToolsPlugin))
-    await install(ctx.plugin(subagentToolPlugin))
+    if (enableDelegation) {
+      await install(ctx.plugin(subagentToolPlugin))
+    }
     await install(ctx.plugin(agentInstructionsPlugin))
     await install(ctx.plugin({
       name: "agent-runtime-context",
