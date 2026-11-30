@@ -2,6 +2,7 @@ import { emitKeypressEvents } from "node:readline"
 import { homedir } from "node:os"
 import { stdin as input, stdout as output } from "node:process"
 import { Service, type Context } from "@deepseek-ai/cordis"
+import { SLASH_COMMANDS, findSlashCommand, parseSlashCommand } from "./tui/commands.js"
 import { TuiRenderer } from "./tui/renderer.js"
 import { TuiState } from "./tui/state.js"
 import { isMouseSequence } from "./tui/terminal.js"
@@ -23,7 +24,7 @@ type PendingApprovalItem = {
 
 /** 负责终端输入、Agent 调用和结果展示。 */
 export class TuiPlugin extends Service {
-  static inject = ["agent", "workspaceRegistry", "sessions", "jobs"]
+  static inject = ["agent", "workspaceRegistry", "sessions", "jobs", "llm"]
 
   private running?: Promise<void>
   private interactive = false
@@ -241,6 +242,52 @@ export class TuiPlugin extends Service {
         }
         return
       }
+      const slashMatches = this.state.activeSlashCommands()
+      if (slashMatches.length > 0) {
+        if (key.name === "up") {
+          this.state.moveSlashSelection(-1)
+          this.renderer.render(this.state)
+          return
+        }
+        if (key.name === "down") {
+          this.state.moveSlashSelection(1)
+          this.renderer.render(this.state)
+          return
+        }
+        if (key.name === "tab") {
+          const picked = this.state.selectedSlashCommand()
+          if (picked) {
+            this.state.setInput(picked.takesArgs ? `${picked.name} ` : picked.name)
+          }
+          this.renderer.render(this.state)
+          return
+        }
+        if (key.name === "escape") {
+          this.state.clearInput()
+          this.renderer.render(this.state)
+          return
+        }
+        if (key.name === "return") {
+          const picked = this.state.selectedSlashCommand()
+          if (picked) {
+            // 如果用户只打了前缀（例如 /re）且命令需要参数，先补全成 "/rename " 方便直接输入参数；
+            // 如果用户已经完整输入了 "/rename" 却没带参数并回车，进入执行逻辑展示用法提示。
+            if (picked.takesArgs && this.state.input.trim().toLowerCase() !== picked.name) {
+              this.state.setInput(`${picked.name} `)
+              this.renderer.render(this.state)
+              return
+            }
+            this.state.clearInput()
+            if (picked.name === "/exit") {
+              interactionStop.abort()
+              return
+            }
+            void this.handleSlashCommand(picked.name)
+            return
+          }
+        }
+      }
+
       if (key.ctrl && key.name === "e") this.toggleFocusedTool()
       else if (key.name === "tab") this.moveToolFocus(key.shift ? -1 : 1)
       else if (key.name === "pageup") this.state.scrollOffset += 5
@@ -257,7 +304,8 @@ export class TuiPlugin extends Service {
         if (!this.state.running) {
           const command = this.state.clearInput().trim()
           if (command === "/exit") interactionStop.abort()
-          else if (command && !this.handleViewCommand(command)) void this.submit(command)
+          else if (command.startsWith("/")) void this.handleSlashCommand(command)
+          else if (command) void this.submit(command)
         }
       } else if (key.name === "escape" && !this.state.running) {
         if (this.hasActiveJobs()) {
@@ -390,23 +438,130 @@ export class TuiPlugin extends Service {
     )
   }
 
-  private handleViewCommand(command: string): boolean {
-    if (command === "/collapse") {
+  private async handleSlashCommand(command: string): Promise<void> {
+    const { name, arg } = parseSlashCommand(command)
+    const spec = findSlashCommand(name)
+
+    if (!spec) {
+      this.state.setNotice(`Unknown command: ${name}. Type /help to list available commands.`)
+      this.renderer.render(this.state)
+      return
+    }
+
+    if (name === "/help") {
+      const width = Math.max(...SLASH_COMMANDS.map((c) => c.usage.length)) + 2
+      this.state.setNotice([
+        "Available commands:",
+        ...SLASH_COMMANDS.map((c) => `  ${c.usage.padEnd(width, " ")}${c.description}`),
+      ].join("\n"))
+      this.renderer.render(this.state)
+      return
+    }
+
+    if (name === "/status") {
+      const session = this.ctx.agent.session
+      const provider = this.ctx.agent.options.provider
+      let modelLabel = provider
+      try {
+        const info = this.ctx.llm.modelInfo(provider)
+        modelLabel = `${info.provider} / ${info.model}${info.contextWindow ? ` (ctx ${info.contextWindow})` : ""}`
+      } catch {
+        // ignore missing adapter info
+      }
+      const jobs = this.ctx.jobs.list(session.sessionId)
+      const activeJobs = jobs.filter((j) => j.status === "running" || j.status === "stopping").length
+      const subagentCount = session.entries().filter((e) => e.type === "subagent/catalog").length
+      const logPath = session.filePath ?? "(in-memory)"
+      this.state.setNotice([
+        `Session:    ${session.sessionName}`,
+        `Session ID: ${session.sessionId}`,
+        `Workspace:  ${session.cwd ?? "(none)"}`,
+        `Log file:   ${logPath}`,
+        `Model:      ${modelLabel}`,
+        `History:    ${session.messages().length} visible messages / ${session.entries().length} log entries`,
+        `Activity:   ${activeJobs} active job(s), ${subagentCount} subagent run(s)`,
+      ].join("\n"))
+      this.renderer.render(this.state)
+      return
+    }
+
+    if (name === "/jobs") {
+      const jobs = this.ctx.jobs.list(this.ctx.agent.session.sessionId)
+      if (jobs.length === 0) {
+        this.state.setNotice("No background jobs in this session.")
+      } else {
+        this.state.setNotice([
+          "Background jobs:",
+          ...jobs.map((job) => `  ${job.id}  [${job.status}]  ${job.label}`),
+        ].join("\n"))
+      }
+      this.renderer.render(this.state)
+      return
+    }
+
+    if (name === "/subagents") {
+      const entries = this.ctx.agent.session.entries()
+      const settled = new Map<string, string>()
+      for (const entry of entries) {
+        if (entry.type === "subagent/settled") {
+          settled.set(entry.data.childSessionId, entry.data.stopReason)
+        }
+      }
+      const children = entries.filter((entry) => entry.type === "subagent/catalog")
+      if (children.length === 0) {
+        this.state.setNotice("No subagents delegated in this session.")
+      } else {
+        this.state.setNotice([
+          "Delegated subagents:",
+          ...children.map((entry) => {
+            const status = settled.get(entry.data.childSessionId) ?? "running"
+            return `  ${entry.data.name}  [${status}]  ${entry.data.childSessionId}`
+          }),
+        ].join("\n"))
+      }
+      this.renderer.render(this.state)
+      return
+    }
+
+    if (name === "/collapse") {
       this.state.collapseTools()
+      this.state.setNotice(undefined)
       this.renderer.render(this.state)
-      return true
+      return
     }
-    const match = /^\/expand\s+(\d+)$/.exec(command)
-    if (!match) return false
-    const index = Number(match[1]) - 1
-    const call = this.toolCalls()[index]
-    if (!call) {
-      this.state.setNotice(`Unknown tool number: ${match[1]}`)
+
+    if (name === "/rename") {
+      if (!arg) {
+        this.state.setNotice(`Usage: ${spec.usage}\nExample: /rename Refactor auth module`)
+        this.renderer.render(this.state)
+        return
+      }
+      try {
+        await this.ctx.sessions.rename(this.ctx.agent.session.sessionId, arg)
+        this.state.setNotice(`Session renamed to: ${arg}`)
+      } catch (error) {
+        this.state.setNotice(`Rename failed: ${String(error)}`)
+      }
       this.renderer.render(this.state)
-      return true
+      return
     }
-    this.state.toggleTool(call.id)
-    this.renderer.render(this.state)
-    return true
+
+    if (name === "/expand") {
+      if (!/^\d+$/.test(arg) || Number(arg) < 1) {
+        this.state.setNotice(`Usage: ${spec.usage}\nExample: /expand 1`)
+        this.renderer.render(this.state)
+        return
+      }
+      const index = Number(arg) - 1
+      const call = this.toolCalls()[index]
+      if (!call) {
+        this.state.setNotice(`Unknown tool number: ${arg}`)
+      } else {
+        this.state.toggleTool(call.id)
+        this.state.setNotice(undefined)
+      }
+      this.renderer.render(this.state)
+      return
+    }
   }
 }

@@ -9,6 +9,7 @@ import {
   isPrintableText,
   moveCursorLeft,
   moveCursorRight,
+  writeFrame,
 } from "./terminal.js"
 import type { TuiTheme } from "./theme.js"
 
@@ -185,7 +186,7 @@ export class WorkspacePicker {
           this.columns(),
           9 + displayWidth(pathBuffer.slice(0, pathCursor)),
         )
-        this.write("\x1b[2J\x1b[H" + lines.join("\n") + `\x1b[?25h\x1b[3;${column}H`)
+        writeFrame(this.write, lines, `\x1b[3;${column}H\x1b[?25h`)
       }
       input.on("keypress", onKeypress)
       output.on("resize", render)

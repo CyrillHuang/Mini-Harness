@@ -8,6 +8,7 @@ import {
   isPrintableText,
   moveCursorLeft,
   moveCursorRight,
+  writeFrame,
 } from "./terminal.js"
 import type { TuiTheme } from "./theme.js"
 
@@ -159,10 +160,7 @@ export class SessionPicker {
             this.columns(),
             5 + displayWidth(nameBuffer.slice(0, nameCursor)),
           )
-          this.write(
-            "\x1b[2J\x1b[H" + lines.join("\n")
-            + `\x1b[?25h\x1b[6;${column}H`,
-          )
+          writeFrame(this.write, lines, `\x1b[6;${column}H\x1b[?25h`)
           return
         }
 
@@ -183,7 +181,7 @@ export class SessionPicker {
           "",
           this.theme.muted("  Up/Down move  Enter select  R rename  Esc back"),
         ]
-        this.write("\x1b[2J\x1b[H" + lines.join("\n") + "\x1b[?25l")
+        writeFrame(this.write, lines, "\x1b[?25l")
       }
       input.on("keypress", onKeypress)
       output.on("resize", render)

@@ -1,5 +1,5 @@
 import type { TuiState } from "./state.js"
-import { displayWidth, wrapLine } from "./terminal.js"
+import { displayWidth, fitDisplayWidth, wrapLine, writeFrame } from "./terminal.js"
 import type { TuiTheme } from "./theme.js"
 import type { Message } from "../types.js"
 
@@ -31,37 +31,82 @@ export class TuiRenderer {
   ) {}
 
   render(state: TuiState): void {
+    const columns = this.columns()
+    const totalRows = this.rows()
     const lines = this.contentLines(state)
-    const height = Math.max(1, this.rows() - 4)
+    const separator = this.theme.muted("─".repeat(Math.max(1, columns)))
+
+    const slashMatches = state.activeSlashCommands()
+    let footer: string[]
+    let inputRowOffset: number
+
+    if (state.approval) {
+      footer = [
+        this.theme.warning("Ctrl+E expand  Y + Enter allow once  N + Enter reject  Esc / Ctrl+C cancel"),
+        separator,
+        "> " + state.approvalInput,
+        separator,
+      ]
+      inputRowOffset = 3
+    } else if (slashMatches.length > 0) {
+      const selectedIdx = Math.max(0, Math.min(state.slashMenuIndex, slashMatches.length - 1))
+      state.slashMenuIndex = selectedIdx
+      const maxMenuItems = Math.max(1, Math.min(8, totalRows - 6))
+      const startIdx = Math.max(0, Math.min(selectedIdx, slashMatches.length - maxMenuItems))
+      const visibleCmds = slashMatches.slice(startIdx, startIdx + maxMenuItems)
+      const nameColWidth = Math.max(14, ...SLASH_NAME_WIDTHS(visibleCmds)) + 2
+
+      const menuLines = visibleCmds.map((cmd, offset) => {
+        const isSelected = startIdx + offset === selectedIdx
+        const marker = isSelected ? "> " : "  "
+        const paddedName = cmd.name.padEnd(nameColWidth, " ")
+        const raw = ` ${marker}${paddedName}${cmd.description}`
+        if (isSelected) {
+          return this.theme.selected(
+            this.theme.assistant(` ${marker}${paddedName}`) +
+            fitDisplayWidth(cmd.description, Math.max(0, columns - displayWidth(` ${marker}${paddedName}`))),
+          )
+        }
+        return fitDisplayWidth(raw, columns)
+      })
+      const remaining = slashMatches.length - (startIdx + visibleCmds.length)
+      if (remaining > 0) {
+        menuLines.push(this.theme.muted(`   ↓ ${remaining} more`))
+      }
+
+      footer = [
+        separator,
+        "> " + state.input,
+        separator,
+        ...menuLines,
+      ]
+      inputRowOffset = 2
+    } else {
+      footer = [
+        this.theme.muted("Tab tools  Ctrl+E expand  Enter submit  Up/Down scroll  Ctrl+C cancel  Esc sessions  /help commands"),
+        separator,
+        "> " + state.input,
+        separator,
+      ]
+      inputRowOffset = 3
+    }
+
+    const height = Math.max(1, totalRows - footer.length)
     const maxOffset = Math.max(0, lines.length - height)
     state.scrollOffset = Math.min(state.scrollOffset, maxOffset)
     const start = Math.max(0, lines.length - height - state.scrollOffset)
     const visible = lines.slice(start, start + height)
     while (visible.length < height) visible.push("")
 
-    const separator = this.theme.muted("─".repeat(Math.max(1, this.columns())))
-    const footer = state.approval
-      ? [
-          this.theme.warning("Ctrl+E expand  Y + Enter allow once  N + Enter reject  Esc / Ctrl+C cancel"),
-          separator,
-          "> " + state.approvalInput,
-          separator,
-        ]
-      : [
-          this.theme.muted("Tab/Shift+Tab tools  Ctrl+E expand  Enter submit  Up/Down scroll  Ctrl+C cancel  Esc sessions  /exit quit"),
-          separator,
-          "> " + state.input,
-          separator,
-        ]
-    const row = Math.max(1, this.rows() - 1)
+    const row = Math.max(1, height + inputRowOffset)
     const column = Math.min(
-      this.columns(),
+      columns,
       3 + displayWidth(state.input.slice(0, state.cursor)),
     )
     const cursorControl = state.approval
-      ? `\x1b[?25h\x1b[${row};${Math.min(this.columns(), 3 + displayWidth(state.approvalInput))}H`
-      : `\x1b[?25h\x1b[${row};${column}H`
-    this.write("\x1b[2J\x1b[H" + [...visible, ...footer].join("\n") + cursorControl)
+      ? `\x1b[${row};${Math.min(columns, 3 + displayWidth(state.approvalInput))}H\x1b[?25h`
+      : `\x1b[${row};${column}H\x1b[?25h`
+    writeFrame(this.write, [...visible, ...footer], cursorControl)
   }
 
   private contentLines(state: TuiState): string[] {
@@ -209,7 +254,7 @@ export class TuiRenderer {
       assistantBlock?.push(...this.wrapBlock(state.pendingText))
     }
     if (!state.running) {
-      if (state.notice) blocks.push([this.theme.warning(state.notice)])
+      if (state.notice) blocks.push(this.wrapBlock(state.notice).map(this.theme.warning))
       if (state.reason?.kind === "error") blocks.push([this.theme.error("error: " + state.reason.error)])
       if (state.reason?.kind === "aborted" || state.reason?.kind === "blocked") {
         blocks.push([this.theme.warning(state.reason.kind + ": " + state.reason.reason)])
@@ -235,4 +280,8 @@ export class TuiRenderer {
     const width = Math.max(1, this.columns())
     return text.split(/\r?\n/).flatMap((line) => wrapLine(line, width))
   }
+}
+
+function SLASH_NAME_WIDTHS(commands: ReadonlyArray<{ name: string }>): number[] {
+  return commands.map((cmd) => cmd.name.length)
 }

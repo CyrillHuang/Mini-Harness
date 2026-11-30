@@ -127,3 +127,18 @@ export function isMouseSequence(text: string | undefined, sequence?: string): bo
   if (text.includes("\x1b[<") || text.includes("\x1b[M")) return true
   return /^\d+;\d+;\d+[Mm]$/.test(text)
 }
+
+/**
+ * 无闪烁整帧刷新：
+ * - 用 DEC Synchronized Output (\x1b[?2026h / l) 缓冲整帧一次性上屏；
+ * - 用 \x1b[H 回到左上角逐行覆盖 + 行尾 \x1b[K 清除残留 + 末尾 \x1b[J 清空余行，
+ *   避免使用 \x1b[2J 先清黑再重绘导致的闪烁。
+ */
+export function writeFrame(
+  write: (text: string) => void,
+  lines: readonly string[],
+  cursorControl: string,
+): void {
+  const body = lines.map((line) => line + "\x1b[K").join("\n")
+  write(`\x1b[?2026h\x1b[?25l\x1b[H${body}\x1b[J${cursorControl}\x1b[?2026l`)
+}

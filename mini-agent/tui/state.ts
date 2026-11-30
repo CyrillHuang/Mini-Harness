@@ -1,6 +1,7 @@
 import type { LogEntry, TurnEndReason } from "../session/session.js"
 import type { ApprovalOutcome, ApprovalRequest } from "../tools/permission.js"
 import type { LlmDelta, Message } from "../types.js"
+import { matchSlashCommands, type SlashCommandSpec } from "./commands.js"
 import { moveCursorLeft, moveCursorRight } from "./terminal.js"
 
 /** 保存当前一次交互的显示数据，不持有终端或 Agent。 */
@@ -11,6 +12,7 @@ export class TuiState {
   running = false
   input = ""
   cursor = 0
+  slashMenuIndex = 0
   scrollOffset = 0
   reason?: TurnEndReason
   notice?: string
@@ -36,6 +38,7 @@ export class TuiState {
     this.running = false
     this.input = ""
     this.cursor = 0
+    this.slashMenuIndex = 0
     this.scrollOffset = 0
     this.reason = undefined
     this.notice = undefined
@@ -76,6 +79,13 @@ export class TuiState {
   insert(text: string): void {
     this.input = this.input.slice(0, this.cursor) + text + this.input.slice(this.cursor)
     this.cursor += text.length
+    this.slashMenuIndex = 0
+  }
+
+  setInput(text: string): void {
+    this.input = text
+    this.cursor = text.length
+    this.slashMenuIndex = 0
   }
 
   backspace(): void {
@@ -83,12 +93,14 @@ export class TuiState {
     const start = moveCursorLeft(this.input, this.cursor)
     this.input = this.input.slice(0, start) + this.input.slice(this.cursor)
     this.cursor = start
+    this.slashMenuIndex = 0
   }
 
   delete(): void {
     if (this.cursor >= this.input.length) return
     const end = moveCursorRight(this.input, this.cursor)
     this.input = this.input.slice(0, this.cursor) + this.input.slice(end)
+    this.slashMenuIndex = 0
   }
 
   moveCursor(offset: number): void {
@@ -101,7 +113,27 @@ export class TuiState {
     const value = this.input
     this.input = ""
     this.cursor = 0
+    this.slashMenuIndex = 0
     return value
+  }
+
+  activeSlashCommands(): SlashCommandSpec[] {
+    if (this.running || this.approval) return []
+    return matchSlashCommands(this.input)
+  }
+
+  moveSlashSelection(delta: 1 | -1): void {
+    const matches = this.activeSlashCommands()
+    if (matches.length === 0) return
+    this.slashMenuIndex = (this.slashMenuIndex + delta + matches.length) % matches.length
+  }
+
+  selectedSlashCommand(): SlashCommandSpec | undefined {
+    const matches = this.activeSlashCommands()
+    if (matches.length === 0) return undefined
+    const clamped = Math.max(0, Math.min(this.slashMenuIndex, matches.length - 1))
+    this.slashMenuIndex = clamped
+    return matches[clamped]
   }
 
   toggleTool(id: string): void {

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict"
+import { matchSlashCommands, parseSlashCommand } from "../tui/commands.js"
+import { TuiRenderer } from "../tui/renderer.js"
 import { TuiState } from "../tui/state.js"
 import { displayWidth, isMouseSequence, moveCursorLeft, moveCursorRight } from "../tui/terminal.js"
+import { createTuiTheme } from "../tui/theme.js"
 
 // 1. UTF-16 surrogate pair safety (emoji / astral plane characters)
 const state = new TuiState()
@@ -25,5 +28,30 @@ assert.equal(isMouseSequence("12;34"), false)
 assert.equal(isMouseSequence("100;200"), false)
 assert.equal(isMouseSequence("0;12;34M"), true)
 assert.equal(isMouseSequence(undefined, "\x1b[<0;10;20M"), true)
+
+// 3. Soft gray selection highlight, flicker-free frame output, & multi-line notice wrapping
+const theme = createTuiTheme(true)
+assert.ok(theme.selected("row").includes("\x1b[48;5;238m"), "selected highlight should use soft dark gray")
+let rendered = ""
+const renderer = new TuiRenderer((chunk) => { rendered = chunk }, theme, () => 16, () => 70)
+state.setNotice("Session: Test\nSession ID: session-123\nWorkspace: /tmp/demo")
+renderer.render(state)
+assert.ok(rendered.includes("Session ID: session-123"))
+assert.ok(rendered.includes("Workspace: /tmp/demo"))
+assert.ok(!rendered.includes("\x1b[2J"), "renderer must not emit full-screen clear \\x1b[2J (causes flicker)")
+assert.ok(rendered.includes("\x1b[?2026h") && rendered.includes("\x1b[?2026l"), "renderer should wrap frame in synchronized output")
+
+// 4. Claude Code-style slash command matching & menu rendering
+assert.equal(matchSlashCommands("/").length, 8)
+assert.equal(matchSlashCommands("/re")[0]?.name, "/rename")
+assert.deepEqual(matchSlashCommands("/rename foo"), [])
+assert.deepEqual(parseSlashCommand("/rename"), { name: "/rename", arg: "" })
+assert.deepEqual(parseSlashCommand("/rename  My Task "), { name: "/rename", arg: "My Task" })
+
+state.setInput("/s")
+assert.ok(state.activeSlashCommands().some((c) => c.name === "/status"))
+renderer.render(state)
+assert.ok(rendered.includes("/status"))
+assert.ok(rendered.includes("/subagents"))
 
 console.log("tui terminal and state acceptance passed")

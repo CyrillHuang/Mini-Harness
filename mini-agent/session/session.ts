@@ -330,6 +330,10 @@ export class Session {
     return this._cwd
   }
 
+  get filePath(): string | undefined {
+    return this.store?.filePath
+  }
+
   get sessionName(): string {
     return this._sessionName
   }

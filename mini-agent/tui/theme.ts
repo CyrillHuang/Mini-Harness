@@ -12,7 +12,7 @@ export type TuiTheme = {
 export function createTuiTheme(color: boolean): TuiTheme {
   const paint = (code: number, text: string) =>
     color
-      ? String.fromCharCode(27) + "[" + code + "m" + text + String.fromCharCode(27) + "[39m"
+      ? `\x1b[${code}m${text}\x1b[39m`
       : text
   return {
     assistant: (text) => paint(36, text),
@@ -21,8 +21,9 @@ export function createTuiTheme(color: boolean): TuiTheme {
     error: (text) => paint(31, text),
     warning: (text) => paint(33, text),
     muted: (text) => paint(90, text),
+    // 使用柔和的浅暗灰背景（ANSI 256色 238），在深色终端下不刺眼且文字清晰可读。
     selected: (text) => color
-      ? String.fromCharCode(27) + "[47m" + text + String.fromCharCode(27) + "[0m"
+      ? `\x1b[48;5;238m${text}\x1b[49m`
       : text,
   }
 }
