@@ -3,10 +3,10 @@ import { appendFile, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Context } from "@deepseek-ai/cordis"
-import { agentInstructionsPlugin } from "../agent/instructions.js"
 import { AgentPlugin } from "../agent/service.js"
 import { llmPlugin } from "../llm/service.js"
 import { PromptService } from "../prompt/service.js"
+import { systemPromptPlugin } from "../prompt/system-prompt.js"
 import { Session } from "../session/session.js"
 import { SessionPlugin } from "../session/service.js"
 import { SessionStore } from "../session/store.js"
@@ -108,7 +108,7 @@ try {
     },
   })
   await ctx.plugin(AgentPlugin, { provider: "m2-test" })
-  await ctx.plugin(agentInstructionsPlugin)
+  await ctx.plugin(systemPromptPlugin)
 
   const s1 = ctx.sessions.create({ cwd: wsDir, name: "s1" })
   ctx.sessions.select(s1.sessionId)

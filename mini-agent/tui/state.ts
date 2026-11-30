@@ -1,4 +1,5 @@
 import type { LogEntry, TurnEndReason } from "../session/session.js"
+import type { SubagentTraceSnapshot } from "../subagents/types.js"
 import type { ApprovalOutcome, ApprovalRequest } from "../tools/permission.js"
 import type { LlmDelta, Message } from "../types.js"
 import { matchSlashCommands, type SlashCommandSpec } from "./commands.js"
@@ -23,6 +24,9 @@ export class TuiState {
   readonly approvalDecisions = new Map<string, ApprovalOutcome>()
   readonly expandedTools = new Set<string>()
   readonly startedToolIds = new Set<string>()
+  readonly subagentTraces = new Map<string, SubagentTraceSnapshot>()
+  readonly subagentLoading = new Set<string>()
+  subagentTraceVersion = 0
   private lastAssistantSeq = -1
   private userCount = 0
   // 记录提交前已有的 user 消息数量，避免重复文本被旧消息提前匹配掉。
@@ -49,6 +53,9 @@ export class TuiState {
     this.approvalDecisions.clear()
     this.expandedTools.clear()
     this.startedToolIds.clear()
+    this.subagentTraces.clear()
+    this.subagentLoading.clear()
+    this.subagentTraceVersion += 1
     this.lastAssistantSeq = -1
     this.userCount = 0
     this.pendingUserBaseline = undefined
@@ -143,6 +150,18 @@ export class TuiState {
 
   collapseTools(): void {
     this.expandedTools.clear()
+  }
+
+  setSubagentTrace(toolCallId: string, trace: SubagentTraceSnapshot): void {
+    this.subagentTraces.set(toolCallId, trace)
+    this.subagentLoading.delete(toolCallId)
+    this.subagentTraceVersion += 1
+  }
+
+  setSubagentLoading(toolCallId: string, loading: boolean): void {
+    if (loading) this.subagentLoading.add(toolCallId)
+    else this.subagentLoading.delete(toolCallId)
+    this.subagentTraceVersion += 1
   }
 
   scrollToTop(): void {

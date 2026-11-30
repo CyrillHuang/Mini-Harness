@@ -1,7 +1,11 @@
+import type { SubagentTraceSnapshot } from "../subagents/types.js"
 import type { TuiState } from "./state.js"
 import { displayWidth, fitDisplayWidth, wrapLine, writeFrame } from "./terminal.js"
 import type { TuiTheme } from "./theme.js"
-import type { Message } from "../types.js"
+import type { Message, ToolCall, ToolResult } from "../types.js"
+
+const SUBAGENT_RESULT_PREVIEW_LINES = 4
+const SUBAGENT_ERROR_PREVIEW_LINES = 8
 
 /** 根据状态绘制内容区和固定底部操作栏。 */
 export class TuiRenderer {
@@ -19,6 +23,7 @@ export class TuiRenderer {
     startedToolIds: string
     focusedToolId: string | undefined
     expandedTools: string
+    subagentTraceVersion: number
     columns: number
     lines: string[]
   }
@@ -131,6 +136,7 @@ export class TuiRenderer {
       && cached.startedToolIds === startedToolIds
       && cached.focusedToolId === state.focusedToolId
       && cached.expandedTools === expandedTools
+      && cached.subagentTraceVersion === state.subagentTraceVersion
       && cached.columns === columns) {
       return cached.lines
     }
@@ -150,6 +156,7 @@ export class TuiRenderer {
       startedToolIds,
       focusedToolId: state.focusedToolId,
       expandedTools,
+      subagentTraceVersion: state.subagentTraceVersion,
       columns,
       lines,
     }
@@ -199,6 +206,22 @@ export class TuiRenderer {
               : state.startedToolIds.has(call.id)
                 ? (state.running ? "running" : "interrupted")
                 : "pending"
+
+          if (call.name === "delegate") {
+            this.renderSubagentCall(
+              assistantBlock,
+              call,
+              result,
+              outcome,
+              status,
+              expanded,
+              focused,
+              state.subagentTraces.get(call.id),
+              state.subagentLoading.has(call.id),
+            )
+            continue
+          }
+
           const marker = (expanded ? "v" : ">") + " tool: " + call.name
           const toolLine = marker + " [" + status + "]"
           if (focused) {
@@ -276,9 +299,223 @@ export class TuiRenderer {
     return blocks
   }
 
+  private renderSubagentCall(
+    target: string[],
+    call: ToolCall,
+    result: ToolResult | undefined,
+    outcome: string | undefined,
+    status: string,
+    expanded: boolean,
+    focused: boolean,
+    trace: SubagentTraceSnapshot | undefined,
+    loading: boolean,
+  ): void {
+    const parsed = parseDelegateArgs(call.arguments)
+    const subagentName = trace?.name ?? parsed.name ?? "Subagent"
+    const summaryLabel = formatSubagentStatus(status, trace)
+    const marker = (expanded ? "v" : ">") + " subagent: " + subagentName
+    const toolLine = marker + " [" + summaryLabel + "]"
+
+    if (focused) {
+      const width = this.columns()
+      const padding = Math.max(0, width - displayWidth(toolLine))
+      const selectedLine = this.theme.tool(marker)
+        + " "
+        + this.theme.muted("[" + summaryLabel + "]")
+        + " ".repeat(padding)
+      target.push(this.theme.selected(selectedLine))
+    } else {
+      target.push(this.theme.tool(marker) + " " + this.theme.muted("[" + summaryLabel + "]"))
+    }
+
+    if (outcome && outcome !== "allowed-once") {
+      const paint = outcome === "rejected" || outcome === "cancelled"
+        ? this.theme.warning
+        : this.theme.error
+      target.push(...this.wrapBlock("Approval " + outcome).map(paint))
+    }
+
+    if (!expanded) return
+
+    const pushNested = (text: string, paint?: (line: string) => string, extraIndent = "") => {
+      const prefixRaw = "  │ " + extraIndent
+      const contentWidth = Math.max(1, this.columns() - displayWidth(prefixRaw))
+      const prefix = this.theme.muted("  │ ") + extraIndent
+      for (const rawLine of text.split(/\r?\n/)) {
+        for (const wrapped of wrapLine(rawLine, contentWidth)) {
+          target.push(prefix + (paint ? paint(wrapped) : wrapped))
+        }
+      }
+    }
+
+    if (parsed.prompt) {
+      pushNested("task: " + parsed.prompt, this.theme.muted)
+    } else if (!trace) {
+      pushNested(call.arguments, this.theme.muted)
+    }
+
+    if (loading && !trace) {
+      pushNested("Loading subagent transcript...", this.theme.muted)
+      return
+    }
+
+    if (!trace) {
+      if (result) {
+        const paint = result.isError ? this.theme.error : this.theme.result
+        pushNested(result.text, paint)
+      }
+      return
+    }
+
+    pushNested("session: " + trace.childSessionId, this.theme.muted)
+
+    const childResults = new Map(
+      trace.messages
+        .filter((msg): msg is ToolResult => msg.role === "tool")
+        .map((msg) => [msg.toolCallId, msg] as const),
+    )
+    const startedSet = new Set(trace.startedToolIds)
+
+    for (const msg of trace.messages) {
+      if (msg.role !== "assistant") continue
+      const hasText = Boolean(msg.text?.trim())
+      const hasTools = Boolean(msg.toolCalls?.length)
+      if (!hasText && !hasTools) continue
+
+      if (hasText) {
+        pushNested("assistant:", this.theme.assistant)
+        pushNested(msg.text, undefined, "  ")
+      }
+      for (const subCall of msg.toolCalls ?? []) {
+        const subResult = childResults.get(subCall.id)
+        const subStatus = subResult
+          ? (subResult.isError ? "error" : "done")
+          : startedSet.has(subCall.id)
+            ? (trace.status === "running" ? "running" : "interrupted")
+            : "pending"
+        const argHint = summarizeToolArgs(subCall.name, subCall.arguments)
+        const header = argHint
+          ? `• ${subCall.name} [${subStatus}] ${argHint}`
+          : `• ${subCall.name} [${subStatus}]`
+        pushNested(header, this.theme.tool)
+
+        if (subResult) {
+          const maxLines = subResult.isError
+            ? SUBAGENT_ERROR_PREVIEW_LINES
+            : SUBAGENT_RESULT_PREVIEW_LINES
+          const { text: preview, omittedLines } = truncatePreviewLines(subResult.text, maxLines)
+          if (preview) {
+            pushNested(
+              preview,
+              subResult.isError ? this.theme.error : this.theme.result,
+              "  ",
+            )
+          }
+          if (omittedLines > 0) {
+            pushNested(`… (+${omittedLines} more lines)`, this.theme.muted, "  ")
+          }
+        }
+      }
+    }
+
+    if (trace.pendingText.trim()) {
+      pushNested("assistant:", this.theme.assistant)
+      pushNested(trace.pendingText, undefined, "  ")
+    }
+    if (trace.error) {
+      pushNested("error: " + trace.error, this.theme.error)
+    }
+    if (result?.isError && !trace.error) {
+      pushNested(result.text, this.theme.error)
+    }
+  }
+
   private wrapBlock(text: string): string[] {
     const width = Math.max(1, this.columns())
     return text.split(/\r?\n/).flatMap((line) => wrapLine(line, width))
+  }
+}
+
+function parseDelegateArgs(raw: string): { name?: string; prompt?: string } {
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {}
+    const obj = parsed as Record<string, unknown>
+    return {
+      name: typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : undefined,
+      prompt: typeof obj.prompt === "string" && obj.prompt.trim() ? obj.prompt.trim() : undefined,
+    }
+  } catch {
+    return {}
+  }
+}
+
+function formatSubagentStatus(
+  fallbackStatus: string,
+  trace: SubagentTraceSnapshot | undefined,
+): string {
+  if (!trace) return fallbackStatus
+  const subCalls = trace.messages.flatMap((msg) =>
+    msg.role === "assistant" ? msg.toolCalls ?? [] : [],
+  )
+  const completedIds = new Set(
+    trace.messages
+      .filter((msg): msg is ToolResult => msg.role === "tool")
+      .map((msg) => msg.toolCallId),
+  )
+  const startedIds = new Set(trace.startedToolIds)
+  const activeCall = trace.status === "running"
+    ? [...subCalls].reverse().find((call) => startedIds.has(call.id) && !completedIds.has(call.id))
+    : undefined
+
+  const baseStatus = trace.status === "completed" ? "done" : trace.status
+  const parts = [baseStatus]
+  if (subCalls.length > 0) {
+    parts.push(`${subCalls.length} ${subCalls.length === 1 ? "tool" : "tools"}`)
+  }
+  if (activeCall) {
+    parts.push(activeCall.name)
+  }
+  return parts.join(" · ")
+}
+
+function summarizeToolArgs(toolName: string, rawArgs: string): string {
+  try {
+    const parsed = JSON.parse(rawArgs) as unknown
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const obj = parsed as Record<string, unknown>
+      const pick = (key: string) =>
+        typeof obj[key] === "string" && obj[key].trim() ? obj[key].trim() : undefined
+      const hint = toolName === "bash"
+        ? pick("command")
+        : toolName === "grep" || toolName === "glob"
+          ? pick("pattern")
+          : pick("path") ?? pick("file_path") ?? pick("job_id")
+      if (hint) {
+        const oneLine = hint.replace(/\s+/g, " ")
+        return oneLine.length > 72 ? oneLine.slice(0, 69) + "..." : oneLine
+      }
+    }
+  } catch {
+    // fall through to compact raw fallback
+  }
+  const compact = rawArgs.replace(/\s+/g, " ").trim()
+  if (!compact || compact === "{}") return ""
+  return compact.length > 72 ? compact.slice(0, 69) + "..." : compact
+}
+
+function truncatePreviewLines(
+  text: string,
+  maxLines: number,
+): { text: string; omittedLines: number } {
+  const lines = text.replace(/\r\n/g, "\n").split("\n")
+  while (lines.length > 0 && lines.at(-1)?.trim() === "") lines.pop()
+  if (lines.length <= maxLines) {
+    return { text: lines.join("\n"), omittedLines: 0 }
+  }
+  return {
+    text: lines.slice(0, maxLines).join("\n"),
+    omittedLines: lines.length - maxLines,
   }
 }
 

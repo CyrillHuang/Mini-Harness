@@ -31,7 +31,7 @@ function createDelegateTool(ctx: Context): Tool {
         },
       },
     },
-    async execute(rawArgs, signal) {
+    async execute(rawArgs, signal, _cwd, callId) {
       const args = rawArgs as DelegateArguments
       if (typeof args.prompt !== "string" || args.prompt.trim().length === 0) {
         throw new Error("delegate prompt must be a non-empty string")
@@ -44,6 +44,7 @@ function createDelegateTool(ctx: Context): Tool {
       const run = await ctx.subagents.start(ctx, {
         prompt: args.prompt,
         ...(args.name === undefined ? {} : { name: args.name }),
+        ...(callId === undefined ? {} : { toolCallId: callId }),
         signal,
       })
       const result = await run.result
@@ -68,12 +69,9 @@ export const subagentToolPlugin = {
   apply(ctx: Context) {
     ctx.effect(() => {
       const disposeTool = ctx.toolRegistry.register(createDelegateTool(ctx))
-      const removeGuidance = ctx.prompt.section(
-        "tools:subagents",
-        1020,
-        "Use delegate for a focused, self-contained subtask. "
-          + "The child returns one final result; do not delegate the same task repeatedly. "
-          + "Check success and tool_errors before claiming that the delegated task succeeded.",
+      const removeGuidance = ctx.prompt.guideline(
+        "Use delegate for focused, self-contained subtasks; check success and tool_errors before claiming completion.",
+        120,
       )
       return () => {
         removeGuidance()

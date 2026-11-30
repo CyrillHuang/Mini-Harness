@@ -17,6 +17,16 @@ export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
     description: "Show current session ID, workspace, model, and log path",
   },
   {
+    name: "/prompt",
+    usage: "/prompt",
+    description: "Inspect the live assembled system prompt and active tools",
+  },
+  {
+    name: "/resume",
+    usage: "/resume",
+    description: "Manage and switch workspaces & sessions (resume, rename, archive, delete)",
+  },
+  {
     name: "/provider",
     usage: "/provider [qwen|deepseek]",
     description: "Switch LLM provider or configure API key",

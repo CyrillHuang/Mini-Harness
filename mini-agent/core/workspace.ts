@@ -61,6 +61,28 @@ export class WorkspaceRegistry extends Service {
     return this.order.map((id) => this.records.get(id) as Workspace)
   }
 
+  /** 仅从工作区注册表中移除记录，绝不删除磁盘上的实际文件夹。 */
+  remove(idOrPath: string): boolean {
+    let targetId: string | undefined
+    if (this.records.has(idOrPath)) {
+      targetId = idOrPath
+    } else {
+      const normalized = resolve(idOrPath)
+      for (const workspace of this.records.values()) {
+        if (workspace.path === idOrPath || workspace.path === normalized) {
+          targetId = workspace.id
+          break
+        }
+      }
+    }
+    if (!targetId) return false
+    this.records.delete(targetId)
+    const idx = this.order.indexOf(targetId)
+    if (idx >= 0) this.order.splice(idx, 1)
+    this.persist()
+    return true
+  }
+
   private loadSaved(): void {
     const raw = readJsonSafeSync(this.file)
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return

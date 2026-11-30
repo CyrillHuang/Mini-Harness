@@ -180,7 +180,7 @@ export class ToolRegistry extends Service {
                   this,
                   "tools/execute",
                   exec,
-                  () => this.executeBody(tool, parsed, options),
+                  () => this.executeBody(tool, parsed, options, exec.id),
                 )
               }
             }
@@ -216,9 +216,10 @@ export class ToolRegistry extends Service {
     tool: Tool,
     args: Record<string, unknown>,
     options: ToolExecutionOptions,
+    callId: string,
   ): Promise<ToolExecutionResult> {
     options.signal?.throwIfAborted()
-    const value = await tool.execute(args, options.signal, options.cwd)
+    const value = await tool.execute(args, options.signal, options.cwd, callId)
     options.signal?.throwIfAborted()
     return { text: String(value), isError: false }
   }

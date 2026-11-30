@@ -136,6 +136,7 @@ export type SessionEventMap = {
       name: string
       delegationDepth: number
       createdAt: number
+      toolCallId?: string
     }
     surfaceOp?: never
   }

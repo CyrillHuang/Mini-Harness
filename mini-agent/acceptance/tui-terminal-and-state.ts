@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { matchSlashCommands, parseSlashCommand } from "../tui/commands.js"
 import { TuiRenderer } from "../tui/renderer.js"
+import { buildResumeRows } from "../tui/resume-picker.js"
 import { TuiState } from "../tui/state.js"
 import { displayWidth, isMouseSequence, moveCursorLeft, moveCursorRight } from "../tui/terminal.js"
 import { createTuiTheme } from "../tui/theme.js"
@@ -42,10 +43,37 @@ assert.ok(!rendered.includes("\x1b[2J"), "renderer must not emit full-screen cle
 assert.ok(rendered.includes("\x1b[?2026h") && rendered.includes("\x1b[?2026l"), "renderer should wrap frame in synchronized output")
 
 // 4. Claude Code-style slash command matching & menu rendering
-assert.equal(matchSlashCommands("/").length, 10)
-assert.equal(matchSlashCommands("/pr")[0]?.name, "/provider")
+assert.equal(matchSlashCommands("/").length, 12)
+assert.deepEqual(matchSlashCommands("/pro").slice(0, 2).map((c) => c.name), ["/prompt", "/provider"])
+assert.equal(matchSlashCommands("/prom")[0]?.name, "/prompt")
+assert.equal(matchSlashCommands("/prov")[0]?.name, "/provider")
 assert.equal(matchSlashCommands("/mo")[0]?.name, "/model")
-assert.equal(matchSlashCommands("/re")[0]?.name, "/rename")
+assert.equal(matchSlashCommands("/res")[0]?.name, "/resume")
+assert.equal(matchSlashCommands("/ren")[0]?.name, "/rename")
+
+// 5. /resume multi-workspace grouping and filtering
+const resumeRows = buildResumeRows(
+  {
+    currentSessionId: "s1",
+    workspaces: [
+      { id: "w1", path: "/proj/alpha", title: "alpha" },
+      { id: "w2", path: "/proj/beta", title: "beta" },
+    ],
+    activeSessions: [
+      { id: "s1", name: "Fix auth", cwd: "/proj/alpha", delegationDepth: 0, filePath: "/tmp/s1.jsonl", createdAt: 1, updatedAt: 10 },
+      { id: "s2", name: "Add tests", cwd: "/proj/beta", delegationDepth: 0, filePath: "/tmp/s2.jsonl", createdAt: 2, updatedAt: 20 },
+    ],
+    archivedSessions: [
+      { id: "s3", name: "Old spike", cwd: "/proj/alpha", delegationDepth: 0, filePath: "/tmp/s3.jsonl", createdAt: 1, updatedAt: 5, archivedAt: 9 },
+    ],
+  },
+  "active",
+  "beta",
+)
+assert.equal(resumeRows.length, 2)
+assert.equal(resumeRows[0]?.kind, "workspace")
+assert.equal(resumeRows[1]?.kind, "session")
+assert.equal(resumeRows[1]?.kind === "session" ? resumeRows[1].summary.id : "", "s2")
 assert.deepEqual(matchSlashCommands("/rename foo"), [])
 assert.deepEqual(parseSlashCommand("/rename"), { name: "/rename", arg: "" })
 assert.deepEqual(parseSlashCommand("/rename  My Task "), { name: "/rename", arg: "My Task" })

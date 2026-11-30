@@ -13,6 +13,11 @@ type PromptSection = {
   text: string
 }
 
+type PromptGuideline = {
+  order: number
+  text: string
+}
+
 type PromptAssembly = {
   system: string
   tools: ToolSchema[]
@@ -24,8 +29,11 @@ export type PromptOptions = {
   persona?: string
 }
 
+const GUIDELINES_ORDER = 200
+
 export class PromptService extends Service {
   private readonly sections = new Map<string, PromptSection>()
+  private readonly guidelines: PromptGuideline[] = []
   private readonly providers: ToolProvider[] = []
 
   constructor(ctx: Context, options: PromptOptions = {}) {
@@ -34,6 +42,7 @@ export class PromptService extends Service {
     ctx.effect(() => {
       return () => {
         this.sections.clear()
+        this.guidelines.length = 0
         this.providers.length = 0
       }
     }, "prompt registrations")
@@ -71,6 +80,18 @@ export class PromptService extends Service {
     this.sections.set(name, { name, order, text: trimmed })
   }
 
+  /** 注册一条简洁行为准则（自动汇总去重至 Guidelines 区块）。 */
+  guideline(text: string, order = 100): () => void {
+    const trimmed = text.trim()
+    if (!trimmed) return () => {}
+    const entry: PromptGuideline = { order, text: trimmed }
+    this.guidelines.push(entry)
+    return () => {
+      const idx = this.guidelines.indexOf(entry)
+      if (idx >= 0) this.guidelines.splice(idx, 1)
+    }
+  }
+
   /** 注册动态工具 schema 来源，返回移除函数。 */
   tools(provider: ToolProvider): () => void {
     this.providers.push(provider)
@@ -80,9 +101,30 @@ export class PromptService extends Service {
     }
   }
 
-  /** 每次请求前重新生成 system prompt 和模型可见工具。 */
+  /** 每次请求前按「静态在前、动态在后」顺序组装 system prompt 与工具列表，最大化缓存命中。 */
   assemble(): PromptAssembly {
-    const system = [...this.sections.values()]
+    const allSections: PromptSection[] = [...this.sections.values()]
+
+    if (this.guidelines.length > 0) {
+      const seen = new Set<string>()
+      const orderedRules = [...this.guidelines]
+        .sort((left, right) => left.order - right.order)
+        .filter((item) => {
+          if (seen.has(item.text)) return false
+          seen.add(item.text)
+          return true
+        })
+        .map((item) => `- ${item.text}`)
+      if (orderedRules.length > 0) {
+        allSections.push({
+          name: "core:guidelines",
+          order: GUIDELINES_ORDER,
+          text: `Guidelines:\n${orderedRules.join("\n")}`,
+        })
+      }
+    }
+
+    const system = allSections
       .sort((left, right) => left.order - right.order || compareNames(left.name, right.name))
       .map((section) => section.text.trim())
       .filter((text) => text.length > 0)

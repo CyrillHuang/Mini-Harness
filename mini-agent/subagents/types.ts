@@ -1,4 +1,5 @@
 import type { Context } from "@deepseek-ai/cordis"
+import type { Message } from "../types.js"
 
 /** 可持久化的 Session 血缘；根 Session 的 depth 为 0。 */
 export type SessionLineage = Readonly<{
@@ -39,4 +40,17 @@ export type SubagentRun = Readonly<{
   id: string
   result: Promise<SubagentResult>
   dispose: () => Promise<void>
+}>
+
+/** 用于 UI 实时或历史展开展示的子 Agent 工作轨迹快照。 */
+export type SubagentTraceSnapshot = Readonly<{
+  parentSessionId: string
+  childSessionId: string
+  toolCallId?: string
+  name: string
+  status: "running" | SubagentStopReason
+  messages: readonly Message[]
+  pendingText: string
+  startedToolIds: readonly string[]
+  error?: string
 }>

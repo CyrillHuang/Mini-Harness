@@ -2,13 +2,13 @@ import type { Context, Fiber } from "@deepseek-ai/cordis"
 import { JobService } from "../jobs/service.js"
 import { jobToolsPlugin } from "../jobs/plugin.js"
 import { PromptService } from "../prompt/service.js"
+import { systemPromptPlugin } from "../prompt/system-prompt.js"
 import { SessionPlugin } from "../session/service.js"
 import { approvalPlugin } from "../tools/approval.js"
 import { basicToolsPlugin } from "../tools/basic.js"
 import { toolPolicyPlugin } from "../tools/policy.js"
 import { toolRegistryPlugin } from "../tools/registry.js"
 import { workspaceGuardPlugin } from "../tools/workspace-guard.js"
-import { agentInstructionsPlugin } from "./instructions.js"
 import { AgentPlugin, type AgentOptions } from "./service.js"
 import { subagentToolPlugin } from "../subagents/plugin.js"
 
@@ -71,7 +71,7 @@ export async function installAgentRuntime(
     if (enableDelegation) {
       await install(ctx.plugin(subagentToolPlugin))
     }
-    await install(ctx.plugin(agentInstructionsPlugin))
+    await install(ctx.plugin(systemPromptPlugin))
     await install(ctx.plugin({
       name: "agent-runtime-context",
       inject: [...AGENT_RUNTIME_SERVICES, "llm"],

@@ -3,15 +3,21 @@ import { homedir } from "node:os"
 import { stdin as input, stdout as output } from "node:process"
 import { Service, type Context } from "@deepseek-ai/cordis"
 import { isSupportedProvider } from "./llm/providers.js"
+import { syncSystemPromptSections } from "./prompt/system-prompt.js"
+import { agentStateDir } from "./session/storage-path.js"
+import { createTokenMeter } from "./session/token-meter.js"
 import { SLASH_COMMANDS, findSlashCommand, parseSlashCommand } from "./tui/commands.js"
 import { ProviderPicker } from "./tui/provider-picker.js"
+import { ResumePicker } from "./tui/resume-picker.js"
 import { TuiRenderer } from "./tui/renderer.js"
 import { TuiState } from "./tui/state.js"
 import { isMouseSequence } from "./tui/terminal.js"
 import { createTuiTheme } from "./tui/theme.js"
 import { SessionPicker } from "./tui/session-picker.js"
 import { WorkspacePicker } from "./tui/workspace-picker.js"
+import type { SubagentStopReason } from "./subagents/types.js"
 import type { ApprovalOutcome, ApprovalRequest } from "./tools/permission.js"
+import type { ToolCall } from "./types.js"
 
 declare module "@deepseek-ai/cordis" {
   interface Context {
@@ -26,7 +32,7 @@ type PendingApprovalItem = {
 
 /** 负责终端输入、Agent 调用和结果展示。 */
 export class TuiPlugin extends Service {
-  static inject = ["agent", "workspaceRegistry", "sessions", "jobs", "llm", "providers"]
+  static inject = ["agent", "workspaceRegistry", "sessions", "jobs", "llm", "providers", "prompt"]
 
   private running?: Promise<void>
   private interactive = false
@@ -53,6 +59,12 @@ export class TuiPlugin extends Service {
     () => Math.max(20, output.columns || 80),
   )
   private readonly providerPicker = new ProviderPicker(
+    (text) => { output.write(text) },
+    this.theme,
+    () => Math.max(12, output.rows || 24),
+    () => Math.max(20, output.columns || 80),
+  )
+  private readonly resumePicker = new ResumePicker(
     (text) => { output.write(text) },
     this.theme,
     () => Math.max(12, output.rows || 24),
@@ -122,6 +134,13 @@ export class TuiPlugin extends Service {
         ctx.on("approval/decided", (request, outcome) => {
           if (!this.interactive) return
           this.state.recordApproval(request.callId, outcome)
+          this.renderer.render(this.state)
+        }),
+        ctx.on("subagent/update", (snapshot) => {
+          if (!this.interactive || !snapshot.toolCallId) return
+          const current = this.ctx.sessions.currentOrUndefined()
+          if (!current || current.sessionId !== snapshot.parentSessionId) return
+          this.state.setSubagentTrace(snapshot.toolCallId, snapshot)
           this.renderer.render(this.state)
         }),
       ]
@@ -442,6 +461,7 @@ export class TuiPlugin extends Service {
     this.state.focusedToolId = call.id
     this.state.toggleTool(call.id)
     this.renderer.render(this.state)
+    void this.loadSubagentTraceIfNeeded(call)
   }
 
   /** 审批中的 call 可能属于隔离的子 Agent；此时回退到外层 delegate。 */
@@ -455,6 +475,77 @@ export class TuiPlugin extends Service {
     this.state.focusedToolId = call.id
     this.state.toggleTool(call.id)
     this.renderer.render(this.state)
+    void this.loadSubagentTraceIfNeeded(call)
+  }
+
+  /** 展开历史 delegate 时按需加载子 Session 轨迹（兼容无 toolCallId 的旧日志）。 */
+  private async loadSubagentTraceIfNeeded(call: ToolCall): Promise<void> {
+    if (call.name !== "delegate") return
+    if (!this.state.expandedTools.has(call.id)) return
+    if (this.state.subagentTraces.has(call.id) || this.state.subagentLoading.has(call.id)) return
+
+    const parentSession = this.ctx.sessions.currentOrUndefined()
+    if (!parentSession) return
+
+    const childSessionId = this.resolveChildSessionId(call.id)
+    if (!childSessionId) return
+
+    const parentSessionId = parentSession.sessionId
+    this.state.setSubagentLoading(call.id, true)
+    this.renderer.render(this.state)
+
+    try {
+      const child = await this.ctx.sessions.openSubagent(parentSessionId, childSessionId)
+      if (this.ctx.sessions.currentOrUndefined()?.sessionId !== parentSessionId) return
+      const settled = parentSession.entries().find(
+        (entry) => entry.type === "subagent/settled" && entry.data.childSessionId === childSessionId,
+      )
+      const status: "running" | SubagentStopReason = settled?.type === "subagent/settled"
+        ? settled.data.stopReason
+        : "completed"
+      const startedToolIds = child.entries()
+        .filter((entry) => entry.type === "tool/call")
+        .map((entry) => entry.data.id)
+      this.state.setSubagentTrace(call.id, Object.freeze({
+        parentSessionId,
+        childSessionId,
+        toolCallId: call.id,
+        name: child.sessionName,
+        status,
+        messages: child.messages(),
+        pendingText: "",
+        startedToolIds,
+      }))
+    } catch {
+      this.state.setSubagentLoading(call.id, false)
+    }
+    if (this.interactive && this.ctx.sessions.currentOrUndefined()?.sessionId === parentSessionId) {
+      this.renderer.render(this.state)
+    }
+  }
+
+  private resolveChildSessionId(toolCallId: string): string | undefined {
+    const parentSession = this.ctx.sessions.currentOrUndefined()
+    if (!parentSession) return undefined
+    for (const entry of parentSession.entries()) {
+      if (entry.type === "subagent/catalog" && entry.data.toolCallId === toolCallId) {
+        return entry.data.childSessionId
+      }
+    }
+    const resultMsg = this.currentMessages().find(
+      (msg) => msg.role === "tool" && msg.toolCallId === toolCallId,
+    )
+    if (resultMsg?.role === "tool") {
+      try {
+        const parsed = JSON.parse(resultMsg.text) as Record<string, unknown>
+        if (typeof parsed.child_session_id === "string" && parsed.child_session_id) {
+          return parsed.child_session_id
+        }
+      } catch {
+        // ignore non-JSON tool result
+      }
+    }
+    return undefined
   }
 
   private toolCalls() {
@@ -510,8 +601,42 @@ export class TuiPlugin extends Service {
       return
     }
 
+    if (name === "/prompt") {
+      await syncSystemPromptSections(this.ctx)
+      const { system, tools } = this.ctx.prompt.assemble()
+      const meter = createTokenMeter()
+      const promptTokens = meter.measure([], {
+        provider: "",
+        model: "",
+        systemPrompt: system,
+        toolsSchema: "",
+      })
+      const totalEnvelopeTokens = meter.measure([], {
+        provider: "",
+        model: "",
+        systemPrompt: system,
+        toolsSchema: JSON.stringify(tools),
+      })
+      const toolNames = tools.map((t) => t.function.name).join(", ") || "(none)"
+      const stateDir = agentStateDir()
+      this.state.setNotice([
+        `System Prompt (~${promptTokens} tokens; with ${tools.length} tool schemas: ~${totalEnvelopeTokens} tokens)`,
+        `Active tools: ${toolNames}`,
+        `Custom files: ${stateDir}/SYSTEM.md (override) | ${stateDir}/APPEND_SYSTEM.md (append) | <workspace>/AGENTS.md`,
+        "─".repeat(60),
+        system || "(empty)",
+      ].join("\n"))
+      this.renderer.render(this.state)
+      return
+    }
+
     if (name === "/provider") {
       await this.handleProviderCommand(arg)
+      return
+    }
+
+    if (name === "/resume") {
+      await this.handleResumeCommand()
       return
     }
 
@@ -594,6 +719,7 @@ export class TuiPlugin extends Service {
       } else {
         this.state.toggleTool(call.id)
         this.state.setNotice(undefined)
+        void this.loadSubagentTraceIfNeeded(call)
       }
       this.renderer.render(this.state)
       return
@@ -702,6 +828,63 @@ export class TuiPlugin extends Service {
     if (!pickedModel) return
     const updated = this.ctx.providers.setModel(pickedModel)
     this.state.setNotice(`Model switched to ${updated.model} (${updated.id})`)
+    this.renderer.render(this.state)
+  }
+
+  private async handleResumeCommand(): Promise<void> {
+    if (this.hasActiveJobs()) {
+      this.state.setNotice("Cannot manage or switch sessions while background jobs are running.")
+      this.renderer.render(this.state)
+      return
+    }
+    if (!this.runOverlay) return
+
+    const choice = await this.runOverlay((signal) =>
+      this.resumePicker.pick(
+        {
+          load: async () => {
+            const [activeSessions, archivedSessions] = await Promise.all([
+              this.ctx.sessions.list(undefined, { archived: false }),
+              this.ctx.sessions.list(undefined, { archived: true }),
+            ])
+            return {
+              currentSessionId: this.ctx.agent.session.sessionId,
+              workspaces: this.ctx.workspaceRegistry.list(),
+              activeSessions,
+              archivedSessions,
+            }
+          },
+          rename: (id, name) => this.ctx.sessions.rename(id, name),
+          setArchived: async (id, archived) => {
+            this.ctx.sessions.setArchived(id, archived)
+          },
+          deleteArchived: (id) => this.ctx.sessions.deleteArchived(id),
+          removeWorkspace: async (cwd) => this.ctx.workspaceRegistry.remove(cwd),
+        },
+        signal,
+      ),
+    )
+
+    if (!choice) return
+    if (choice.kind === "open") {
+      await this.ctx.sessions.restore(choice.id)
+    } else {
+      const workspace = this.ctx.workspaceRegistry.create(choice.cwd)
+      const session = this.ctx.sessions.create({
+        cwd: workspace.path,
+        name: choice.name,
+      })
+      this.ctx.sessions.select(session.sessionId)
+    }
+
+    const session = this.ctx.agent.session
+    const recoveryNotice = session.consumeRecoveryNotice()
+    this.state.resetSession()
+    this.state.restoreApprovalDecisions(session.approvalDecisions())
+    this.syncState()
+    this.state.setNotice(
+      recoveryNotice ?? `Switched to: ${session.sessionName}  (${session.cwd})`,
+    )
     this.renderer.render(this.state)
   }
 }

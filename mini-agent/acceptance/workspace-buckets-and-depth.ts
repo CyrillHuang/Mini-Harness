@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { Context } from "@deepseek-ai/cordis"
 import { installAgentRuntime } from "../agent/runtime.js"
+import { WorkspaceRegistry } from "../core/workspace.js"
 import { llmPlugin } from "../llm/service.js"
 import { Session } from "../session/session.js"
 import { SessionStore } from "../session/store.js"
@@ -33,9 +34,17 @@ try {
   await legacyStore.close()
 
   const ctx = new Context()
+  await ctx.plugin(WorkspaceRegistry)
   await ctx.plugin(llmPlugin)
   await ctx.plugin(SubagentService) // default maxDepth = 1
   assert.equal(ctx.subagents.maxDepth, 1)
+
+  // WorkspaceRegistry.remove unregisters bookmark without deleting folder on disk
+  ctx.workspaceRegistry.create(wsA, "proj-a")
+  ctx.workspaceRegistry.create(wsB, "proj-b")
+  assert.equal(ctx.workspaceRegistry.remove(wsB), true)
+  assert.equal(ctx.workspaceRegistry.list().some((w) => w.path === wsB), false)
+  assert.equal(existsSync(wsB), true, "removing workspace must never delete the directory on disk")
 
   let childToolNames: string[] = []
   let childSystemPrompt = ""

@@ -82,5 +82,6 @@ export type Tool = {
     args: unknown,
     signal?: AbortSignal,
     cwd?: string,
+    callId?: string,
   ): unknown | Promise<unknown>
 }

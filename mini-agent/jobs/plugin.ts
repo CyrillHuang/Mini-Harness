@@ -108,11 +108,9 @@ export const jobToolsPlugin = {
     ctx.effect(() => {
       const wakeCounts = new Map<string, number>()
       const disposers = createJobTools(ctx).map((tool) => ctx.toolRegistry.register(tool))
-      const removeGuidance = ctx.prompt.section(
-        "tools:jobs",
-        1010,
-        "Track every background job id you start. Continue independent work instead of polling. "
-          + "Before answering, collect relevant jobs with job_output or stop unneeded jobs with job_kill.",
+      const removeGuidance = ctx.prompt.guideline(
+        "Track background job IDs; continue independent work instead of polling, and collect results with job_output or stop unneeded jobs with job_kill.",
+        110,
       )
       const removeListener = ctx.jobs.onDone((job, owner) => {
         if (!owner) return

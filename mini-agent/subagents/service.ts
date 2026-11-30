@@ -1,5 +1,6 @@
 import { Service, type Context } from "@deepseek-ai/cordis"
 import { errorMessage, positiveInteger } from "../core/utils.js"
+import { emitSafelyFrom } from "../events.js"
 import {
   installAgentRuntime,
   isolateAgentRuntime,
@@ -8,17 +9,24 @@ import {
 import type { AgentRunResult } from "../agent/service.js"
 import type { Session } from "../session/session.js"
 import type { ApprovalService } from "../tools/approval.js"
+import type { Message } from "../types.js"
 import type {
   SessionLineage,
   SubagentResult,
   SubagentRun,
   SubagentSetup,
+  SubagentStopReason,
   SubagentToolError,
+  SubagentTraceSnapshot,
 } from "./types.js"
 
 declare module "@deepseek-ai/cordis" {
   interface Context {
     subagents: SubagentService
+  }
+
+  interface Events {
+    "subagent/update": (snapshot: SubagentTraceSnapshot) => void
   }
 }
 
@@ -29,6 +37,7 @@ export type SubagentServiceOptions = {
 export type SubagentStartOptions = {
   prompt: string
   name?: string
+  toolCallId?: string
   setup?: SubagentSetup
   signal?: AbortSignal
 }
@@ -162,6 +171,7 @@ export class SubagentService extends Service {
           name: session.sessionName,
           delegationDepth: lineage.delegationDepth,
           createdAt: Date.now(),
+          ...(options.toolCallId ? { toolCallId: options.toolCallId } : {}),
         },
       })
 
@@ -179,10 +189,72 @@ export class SubagentService extends Service {
         this.assertOpen()
       }
 
+      // 将子 Agent 内部进展以不可变快照实时转发给父级 UI（如 TUI 展开视图）。
+      let pendingText = ""
+      let lastAssistantSeq = -1
+      const emitTrace = (
+        status: "running" | SubagentStopReason,
+        extraMessages?: readonly Message[],
+        error?: string,
+      ) => {
+        const entries = session.entries()
+        const latestAssistantSeq = [...entries]
+          .reverse()
+          .find((entry) => entry.type === "assistant/message")?.seq
+        if (latestAssistantSeq !== undefined && latestAssistantSeq > lastAssistantSeq) {
+          pendingText = ""
+          lastAssistantSeq = latestAssistantSeq
+        }
+        const startedToolIds = entries
+          .filter((entry) => entry.type === "tool/call")
+          .map((entry) => entry.data.id)
+        const baseMessages = session.messages()
+        const messages = extraMessages ? [...baseMessages, ...extraMessages] : baseMessages
+        emitSafelyFrom(this.ctx, this, "subagent/update", Object.freeze({
+          parentSessionId: parentSession.sessionId,
+          childSessionId: session.sessionId,
+          ...(options.toolCallId ? { toolCallId: options.toolCallId } : {}),
+          name: session.sessionName,
+          status,
+          messages,
+          pendingText: status === "running" ? pendingText : "",
+          startedToolIds,
+          ...(error ? { error } : {}),
+        }))
+      }
+      const traceDisposers = [
+        child.on("agent/assistant-delta", (delta) => {
+          if (delta.text) {
+            pendingText += delta.text
+            emitTrace("running")
+          }
+        }),
+        child.on("agent/assistant-attempt-discard", () => {
+          pendingText = ""
+          emitTrace("running")
+        }),
+        child.on("tool/call", () => {
+          emitTrace("running")
+        }),
+        child.on("tools/result", (call, result) => {
+          const alreadyLogged = session.messages().some(
+            (message) => message.role === "tool" && message.toolCallId === call.id,
+          )
+          emitTrace(
+            "running",
+            alreadyLogged
+              ? undefined
+              : [{ role: "tool", toolCallId: call.id, text: result.text, isError: result.isError }],
+          )
+        }),
+      ]
+      emitTrace("running")
+
       let cleaned = false
       const cleanup = async (): Promise<void> => {
         if (cleaned) return
         cleaned = true
+        for (const dispose of traceDisposers.reverse()) dispose()
         removeExternalAbort()
         removeApprovalProxy()
         removeControllerAbort()
@@ -195,6 +267,7 @@ export class SubagentService extends Service {
         options.prompt,
         parentSession,
         cleanup,
+        (finalResult) => emitTrace(finalResult.stopReason, undefined, finalResult.error),
       )
       const run: SubagentRun = Object.freeze({
         id: session.sessionId,
@@ -250,6 +323,7 @@ export class SubagentService extends Service {
     prompt: string,
     parentSession: Session,
     cleanup: () => Promise<void>,
+    onSettled?: (result: SubagentResult) => void,
   ): Promise<SubagentResult> {
     let result: SubagentResult
     try {
@@ -266,6 +340,8 @@ export class SubagentService extends Service {
         toolErrors: [],
       }
     }
+
+    onSettled?.(result)
 
     let settlementError: unknown
     try {

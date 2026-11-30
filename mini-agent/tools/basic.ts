@@ -55,17 +55,14 @@ export const basicToolsPlugin = {
       const disposers = Object.values(createBasicTools(ctx)).map((tool) =>
         ctx.toolRegistry.register(tool),
       )
-      const removeGuidance = ctx.prompt.section(
-        "tools:guidance",
-        1000,
-        "Use list, glob, grep, and read for parallel read-only workspace exploration.\n"
-          + "Before editing a file, use read to verify the original content.\n"
-          + "Use edit for exact replacements; use write only when creating or replacing an entire file.\n"
-          + "Use bash for shell commands, tests, and builds.",
-      )
+      const removeGuidelines = [
+        ctx.prompt.guideline("Prefer read-only tools (list, glob, grep, read) over bash for exploring and inspecting files.", 100),
+        ctx.prompt.guideline("Use read to examine files before editing; prefer edit for surgical replacements and write for new or full-file rewrites.", 101),
+        ctx.prompt.guideline("Use bash for shell commands, builds, and running tests.", 102),
+      ]
 
       return () => {
-        removeGuidance()
+        for (const dispose of removeGuidelines.reverse()) dispose()
         for (const dispose of disposers.reverse()) dispose()
       }
     }, "basic tool registrations")
