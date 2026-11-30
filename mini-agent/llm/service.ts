@@ -52,6 +52,16 @@ export class LlmService extends Service {
     }
   }
 
+  /** 注册或热替换已有 provider 的 adapter（供 /provider 与 /model 运行时切换使用）。 */
+  setAdapter(provider: string, adapter: LlmAdapter): () => void {
+    this.adapters.set(provider, adapter)
+    return () => {
+      if (this.adapters.get(provider) === adapter) {
+        this.adapters.delete(provider)
+      }
+    }
+  }
+
   request(
     provider: string,
     messages: Message[],

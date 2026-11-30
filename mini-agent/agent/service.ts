@@ -193,6 +193,14 @@ export class AgentPlugin extends Service {
     return this.context.sessions.current()
   }
 
+  /** 空闲时切换当前使用的 LLM provider。 */
+  setProvider(provider: string): void {
+    if (this.phase.kind !== "idle") {
+      throw new Error("Cannot switch provider while Agent is running")
+    }
+    this.options.provider = provider
+  }
+
   /** Agent 的运行入口。 */
   async run(options: AgentRunOptions): Promise<AgentRunResult> {
     if (options.userText !== undefined) {

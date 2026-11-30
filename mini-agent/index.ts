@@ -5,8 +5,10 @@ import {
   type InstalledAgentRuntime,
 } from "./agent/runtime.js"
 import { WorkspaceRegistry } from "./core/workspace.js"
-import { deepseekPlugin } from "./llm/deepseek.js"
-import { qwenPlugin } from "./llm/qwen.js"
+import {
+  isSupportedProvider,
+  ProviderConfigService,
+} from "./llm/providers.js"
 import { llmPlugin } from "./llm/service.js"
 import { SubagentService } from "./subagents/service.js"
 import { TuiPlugin } from "./tui.js"
@@ -17,7 +19,7 @@ Usage:
   pnpm run mini-agent [-- --provider <qwen|deepseek>]
 
 Options:
-  --provider <name>     LLM provider: qwen | deepseek (default: MINI_AGENT_PROVIDER or qwen)
+  --provider <name>     LLM provider: qwen | deepseek (saved via /provider if omitted)
   -h, --help            Show this help message
 `
 
@@ -35,15 +37,8 @@ if (values.help) {
   process.exit(0)
 }
 
-const provider = values.provider ?? process.env.MINI_AGENT_PROVIDER ?? "qwen"
-const providerPlugin = provider === "qwen"
-  ? qwenPlugin
-  : provider === "deepseek"
-    ? deepseekPlugin
-    : undefined
-
-if (!providerPlugin) {
-  throw new Error(`Unknown provider "${provider}". Expected "qwen" or "deepseek".`)
+if (values.provider !== undefined && !isSupportedProvider(values.provider)) {
+  throw new Error(`Unknown provider "${values.provider}". Expected "qwen" or "deepseek".`)
 }
 
 /** 组合应用插件，并负责整个 Context 的有序启动与优雅关闭。 */
@@ -53,10 +48,12 @@ let agentRuntime: InstalledAgentRuntime | undefined
 try {
   await context.plugin(WorkspaceRegistry)
   await context.plugin(llmPlugin)
-  await context.plugin(providerPlugin)
+  await context.plugin(ProviderConfigService, {
+    ...(values.provider ? { initialProvider: values.provider } : {}),
+  })
   await context.plugin(SubagentService)
   agentRuntime = await installAgentRuntime(context, {
-    provider,
+    provider: context.providers.activeProvider,
   })
   await context.plugin(TuiPlugin)
   await context.tui.start()

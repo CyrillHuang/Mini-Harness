@@ -2,7 +2,9 @@ import { emitKeypressEvents } from "node:readline"
 import { homedir } from "node:os"
 import { stdin as input, stdout as output } from "node:process"
 import { Service, type Context } from "@deepseek-ai/cordis"
+import { isSupportedProvider } from "./llm/providers.js"
 import { SLASH_COMMANDS, findSlashCommand, parseSlashCommand } from "./tui/commands.js"
+import { ProviderPicker } from "./tui/provider-picker.js"
 import { TuiRenderer } from "./tui/renderer.js"
 import { TuiState } from "./tui/state.js"
 import { isMouseSequence } from "./tui/terminal.js"
@@ -24,10 +26,11 @@ type PendingApprovalItem = {
 
 /** 负责终端输入、Agent 调用和结果展示。 */
 export class TuiPlugin extends Service {
-  static inject = ["agent", "workspaceRegistry", "sessions", "jobs", "llm"]
+  static inject = ["agent", "workspaceRegistry", "sessions", "jobs", "llm", "providers"]
 
   private running?: Promise<void>
   private interactive = false
+  private runOverlay?: <T>(fn: (signal: AbortSignal) => Promise<T>) => Promise<T>
   private readonly approvalQueue: PendingApprovalItem[] = []
   private readonly state = new TuiState()
   private readonly theme = createTuiTheme(Boolean(output.isTTY) && process.env.NO_COLOR === undefined)
@@ -44,6 +47,12 @@ export class TuiPlugin extends Service {
     () => Math.max(20, output.columns || 80),
   )
   private readonly sessionPicker = new SessionPicker(
+    (text) => { output.write(text) },
+    this.theme,
+    () => Math.max(12, output.rows || 24),
+    () => Math.max(20, output.columns || 80),
+  )
+  private readonly providerPicker = new ProviderPicker(
     (text) => { output.write(text) },
     this.theme,
     () => Math.max(12, output.rows || 24),
@@ -323,12 +332,28 @@ export class TuiPlugin extends Service {
     input.on("keypress", onKeypress)
     const onResize = () => this.renderer.render(this.state)
     output.on("resize", onResize)
+    this.runOverlay = async <T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+      input.off("keypress", onKeypress)
+      output.off("resize", onResize)
+      try {
+        return await fn(interactionStop.signal)
+      } finally {
+        if (!interactionStop.signal.aborted && input.isTTY) {
+          input.setRawMode(true)
+          input.resume()
+          input.on("keypress", onKeypress)
+          output.on("resize", onResize)
+          this.renderer.render(this.state)
+        }
+      }
+    }
     try {
       await new Promise<void>((resolve) => {
         if (interactionStop.signal.aborted) resolve()
         else interactionStop.signal.addEventListener("abort", () => resolve(), { once: true })
       })
     } finally {
+      this.runOverlay = undefined
       this.cancelAllApprovals("cancelled")
       this.interactive = false
       input.off("keypress", onKeypress)
@@ -485,6 +510,16 @@ export class TuiPlugin extends Service {
       return
     }
 
+    if (name === "/provider") {
+      await this.handleProviderCommand(arg)
+      return
+    }
+
+    if (name === "/model") {
+      await this.handleModelCommand(arg)
+      return
+    }
+
     if (name === "/jobs") {
       const jobs = this.ctx.jobs.list(this.ctx.agent.session.sessionId)
       if (jobs.length === 0) {
@@ -563,5 +598,110 @@ export class TuiPlugin extends Service {
       this.renderer.render(this.state)
       return
     }
+  }
+
+  private async handleProviderCommand(arg: string): Promise<void> {
+    if (arg) {
+      const target = arg.toLowerCase()
+      if (!isSupportedProvider(target)) {
+        this.state.setNotice(`Unsupported provider: ${arg}\nSupported providers: qwen, deepseek`)
+        this.renderer.render(this.state)
+        return
+      }
+      const info = this.ctx.providers.getProvider(target)
+      if (!info.hasApiKey && this.runOverlay) {
+        const picked = await this.runOverlay((signal) =>
+          this.providerPicker.pickProvider(this.ctx.providers.listProviders(), signal, target),
+        )
+        if (!picked) return
+        if (picked.kind === "set-key") {
+          this.ctx.providers.setApiKey(picked.providerId, picked.apiKey)
+        } else if (picked.kind === "clear-key") {
+          this.ctx.providers.clearApiKey(picked.providerId)
+        }
+      }
+      const updated = this.ctx.providers.selectProvider(target)
+      this.ctx.agent.setProvider(updated.id)
+      const modelHint = updated.model
+        ? `Model: ${updated.model}`
+        : "Model: (not selected — run /model to fetch & pick a model)"
+      this.state.setNotice(
+        `Provider switched to ${updated.label}\n${modelHint}   API Key: ${updated.maskedApiKey}`,
+      )
+      this.renderer.render(this.state)
+      return
+    }
+
+    if (!this.runOverlay) return
+    const picked = await this.runOverlay((signal) =>
+      this.providerPicker.pickProvider(this.ctx.providers.listProviders(), signal),
+    )
+    if (!picked) return
+    if (picked.kind === "clear-key") {
+      const cleared = this.ctx.providers.clearApiKey(picked.providerId)
+      this.state.setNotice(
+        `API key cleared for ${cleared.label} (key: not set)`,
+      )
+      this.renderer.render(this.state)
+      return
+    }
+    if (picked.kind === "set-key") {
+      this.ctx.providers.setApiKey(picked.providerId, picked.apiKey)
+    }
+    const updated = this.ctx.providers.selectProvider(picked.providerId)
+    this.ctx.agent.setProvider(updated.id)
+    const modelHint = updated.model
+      ? `Model: ${updated.model}`
+      : "Model: (not selected — run /model to fetch & pick a model)"
+    this.state.setNotice(
+      `Provider switched to ${updated.label}\n${modelHint}   API Key: ${updated.maskedApiKey}`,
+    )
+    this.renderer.render(this.state)
+  }
+
+  private async handleModelCommand(arg: string): Promise<void> {
+    const active = this.ctx.providers.getProvider(this.ctx.providers.activeProvider)
+    if (!active.hasApiKey) {
+      this.state.setNotice(
+        `Provider "${active.id}" has no API key configured.\nRun /provider first to select a provider and enter your API key.`,
+      )
+      this.renderer.render(this.state)
+      return
+    }
+
+    if (arg) {
+      const updated = this.ctx.providers.setModel(arg)
+      this.state.setNotice(`Model switched to ${updated.model} (${updated.id})`)
+      this.renderer.render(this.state)
+      return
+    }
+
+    if (!this.runOverlay) return
+    this.state.setNotice(`Fetching models from ${active.label} (${active.baseUrl}/models)...`)
+    this.renderer.render(this.state)
+
+    let models: string[]
+    try {
+      models = await this.ctx.providers.fetchModels(active.id)
+    } catch (error) {
+      this.state.setNotice(`Failed to fetch models from ${active.label}: ${String(error)}`)
+      this.renderer.render(this.state)
+      return
+    }
+
+    if (models.length === 0) {
+      this.state.setNotice(`No models returned by ${active.label}. You can set one manually via /model <model-id>.`)
+      this.renderer.render(this.state)
+      return
+    }
+
+    this.state.setNotice(undefined)
+    const pickedModel = await this.runOverlay((signal) =>
+      this.providerPicker.pickModel(active, models, signal),
+    )
+    if (!pickedModel) return
+    const updated = this.ctx.providers.setModel(pickedModel)
+    this.state.setNotice(`Model switched to ${updated.model} (${updated.id})`)
+    this.renderer.render(this.state)
   }
 }

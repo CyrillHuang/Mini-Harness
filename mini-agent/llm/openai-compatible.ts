@@ -1,4 +1,3 @@
-import type { Context } from "@deepseek-ai/cordis"
 import { errorMessage, readPositiveIntEnv } from "../core/utils.js"
 import type { AssistantReply, LlmDelta, LlmUsage, Message, ToolSchema } from "../types.js"
 import {
@@ -111,6 +110,65 @@ export function createOpenAICompatibleRequest(
       : {}),
     stream: false,
   }
+}
+
+export async function listOpenAICompatibleModels(
+  connection: OpenAIConnection,
+  signal?: AbortSignal,
+): Promise<string[]> {
+  const effectiveSignal = combineSignalWithTimeout(signal, connection.timeoutMs ?? 15_000)
+  let response: Response
+  try {
+    response = await fetch(
+      `${connection.baseUrl.replace(/\/+$/, "")}/models`,
+      {
+        method: "GET",
+        headers: {
+          authorization: `Bearer ${connection.apiKey}`,
+        },
+        signal: effectiveSignal,
+      },
+    )
+  } catch (error) {
+    if (signal?.aborted) throw error
+    throw createLlmRequestError({
+      message: errorMessage(error),
+      code: "NETWORK",
+    }, { cause: error })
+  }
+
+  if (!response.ok) {
+    throw await responseError(response)
+  }
+
+  let body: unknown
+  try {
+    body = await response.json()
+  } catch (error) {
+    throw createLlmRequestError({
+      message: `Invalid JSON response from /models: ${errorMessage(error)}`,
+      code: "PROVIDER",
+    }, { cause: error })
+  }
+
+  const data = body && typeof body === "object" && "data" in body && Array.isArray((body as { data?: unknown }).data)
+    ? (body as { data: unknown[] }).data
+    : undefined
+  if (!data) {
+    throw createLlmRequestError({
+      message: "Provider /models response missing data array",
+      code: "PROVIDER",
+    })
+  }
+
+  const ids = new Set<string>()
+  for (const item of data) {
+    if (item && typeof item === "object" && typeof (item as { id?: unknown }).id === "string") {
+      const id = (item as { id: string }).id.trim()
+      if (id) ids.add(id)
+    }
+  }
+  return [...ids].sort((left, right) => left.localeCompare(right))
 }
 
 export async function callOpenAICompatibleModel(
@@ -340,24 +398,6 @@ export function createOpenAICompatibleAdapter(
           attempt += 1
         }
       }
-    },
-  }
-}
-
-/** 创建注册到 Cordis LlmService 的 OpenAI-Compatible Provider 插件。 */
-export function createOpenAICompatibleProviderPlugin(
-  config: OpenAIProviderConfig,
-) {
-  return {
-    name: config.provider,
-    inject: ["llm"] as const,
-
-    apply(ctx: Context) {
-      const adapter = createOpenAICompatibleAdapter(config)
-      ctx.effect(
-        () => ctx.llm.registerAdapter(config.provider, adapter),
-        `${config.provider} adapter registration`,
-      )
     },
   }
 }

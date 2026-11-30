@@ -1,0 +1,317 @@
+import { emitKeypressEvents } from "node:readline"
+import { stdin as input, stdout as output } from "node:process"
+import type { ProviderStatus, SupportedProviderId } from "../llm/providers.js"
+import {
+  displayWidth,
+  fitDisplayWidth,
+  isMouseSequence,
+  isPrintableText,
+  moveCursorLeft,
+  moveCursorRight,
+  writeFrame,
+} from "./terminal.js"
+import type { TuiTheme } from "./theme.js"
+
+export type ProviderPickResult =
+  | { kind: "select"; providerId: SupportedProviderId }
+  | { kind: "set-key"; providerId: SupportedProviderId; apiKey: string }
+  | { kind: "clear-key"; providerId: SupportedProviderId }
+
+/** 用键盘切换模型提供商、输入 API Key 或从在线拉取的模型列表中筛选切换模型。 */
+export class ProviderPicker {
+  constructor(
+    private readonly write: (text: string) => void,
+    private readonly theme: TuiTheme,
+    private readonly rows: () => number = () => 24,
+    private readonly columns: () => number = () => 80,
+  ) {}
+
+  async pickProvider(
+    providers: readonly ProviderStatus[],
+    signal: AbortSignal,
+    initialKeyProvider?: SupportedProviderId,
+  ): Promise<ProviderPickResult | undefined> {
+    if (!input.isTTY || providers.length === 0) return undefined
+
+    let selected = Math.max(
+      0,
+      providers.findIndex((p) =>
+        initialKeyProvider ? p.id === initialKeyProvider : p.active,
+      ),
+    )
+    let mode: "list" | "apikey" = initialKeyProvider ? "apikey" : "list"
+    let keyBuffer = ""
+    let keyCursor = 0
+    let errorHint = ""
+
+    emitKeypressEvents(input)
+    input.setRawMode(true)
+    input.resume()
+
+    return await new Promise<ProviderPickResult | undefined>((resolve) => {
+      let settled = false
+      const finish = (value: ProviderPickResult | undefined) => {
+        if (settled) return
+        settled = true
+        input.off("keypress", onKeypress)
+        output.off("resize", render)
+        signal.removeEventListener("abort", onAbort)
+        input.setRawMode(false)
+        this.write("\x1b[?25h")
+        resolve(value)
+      }
+      const onAbort = () => finish(undefined)
+
+      const onKeypress = (
+        text: string | undefined,
+        key: { name?: string; ctrl?: boolean; meta?: boolean; sequence?: string },
+      ) => {
+        if (isMouseSequence(text, key.sequence)) return
+        const current = providers[selected]
+        if (!current) return
+
+        if (mode === "apikey") {
+          if (key.name === "escape" || (key.ctrl && key.name === "c")) {
+            if (initialKeyProvider) {
+              finish(undefined)
+              return
+            }
+            mode = "list"
+            keyBuffer = ""
+            keyCursor = 0
+            errorHint = ""
+            render()
+            return
+          }
+          if (key.name === "return") {
+            const trimmed = keyBuffer.trim()
+            if (!trimmed) {
+              finish({ kind: "clear-key", providerId: current.id })
+              return
+            }
+            finish({ kind: "set-key", providerId: current.id, apiKey: trimmed })
+            return
+          }
+          if (key.name === "left") keyCursor = moveCursorLeft(keyBuffer, keyCursor)
+          else if (key.name === "right") keyCursor = moveCursorRight(keyBuffer, keyCursor)
+          else if (key.name === "backspace") {
+            if (keyCursor > 0) {
+              const start = moveCursorLeft(keyBuffer, keyCursor)
+              keyBuffer = keyBuffer.slice(0, start) + keyBuffer.slice(keyCursor)
+              keyCursor = start
+              errorHint = ""
+            }
+          } else if (key.name === "delete") {
+            if (keyCursor < keyBuffer.length) {
+              const end = moveCursorRight(keyBuffer, keyCursor)
+              keyBuffer = keyBuffer.slice(0, keyCursor) + keyBuffer.slice(end)
+              errorHint = ""
+            }
+          } else if (text && !key.ctrl && !key.meta && isPrintableText(text)) {
+            keyBuffer = keyBuffer.slice(0, keyCursor) + text + keyBuffer.slice(keyCursor)
+            keyCursor += text.length
+            errorHint = ""
+          }
+          render()
+          return
+        }
+
+        if (key.name === "escape" || (key.ctrl && key.name === "c")) {
+          finish(undefined)
+          return
+        }
+        if (key.name === "up") selected = (selected - 1 + providers.length) % providers.length
+        else if (key.name === "down") selected = (selected + 1) % providers.length
+        else if (text?.toLowerCase() === "k") {
+          mode = "apikey"
+          keyBuffer = ""
+          keyCursor = 0
+          errorHint = ""
+        } else if (text?.toLowerCase() === "d" || key.name === "delete" || key.name === "backspace") {
+          finish({ kind: "clear-key", providerId: current.id })
+          return
+        } else if (key.name === "return") {
+          if (current.hasApiKey) {
+            finish({ kind: "select", providerId: current.id })
+            return
+          }
+          // 尚未配置 API Key 时直接引导用户输入。
+          mode = "apikey"
+          keyBuffer = ""
+          keyCursor = 0
+          errorHint = ""
+        }
+        render()
+      }
+
+      const render = () => {
+        if (settled) return
+        const current = providers[selected]
+        if (mode === "apikey" && current) {
+          const masked = "*".repeat(keyBuffer.length)
+          const lines = [
+            "",
+            this.theme.assistant(`  Configure API key — ${current.label}`),
+            this.theme.muted(`  Current key: ${current.maskedApiKey}   Endpoint: ${current.baseUrl}`),
+            "",
+            this.theme.muted("  Paste or type your API key (saved locally with 0600 permissions; leave empty to clear)"),
+            "  > " + masked,
+            "",
+            ...(errorHint ? [this.theme.error("  " + errorHint), ""] : []),
+            this.theme.muted("  Enter save / clear  Esc cancel"),
+          ]
+          const column = Math.min(this.columns(), 5 + keyCursor)
+          writeFrame(this.write, lines, `\x1b[6;${column}H\x1b[?25h`)
+          return
+        }
+
+        const lines = [
+          "",
+          this.theme.assistant("  Select LLM provider"),
+          "",
+          ...providers.map((provider, index) => {
+            const isSelected = index === selected
+            const marker = isSelected ? ">" : " "
+            const tag = provider.active ? " [active]" : ""
+            const modelText = provider.model || "(not selected)"
+            const keyInfo = provider.hasApiKey ? `key: ${provider.maskedApiKey}` : "key: not set"
+            const text = `  ${marker} ${(provider.id + tag).padEnd(18, " ")} model: ${modelText.padEnd(20, " ")} ${keyInfo}`
+            if (!isSelected) return fitDisplayWidth(text, this.columns())
+            return this.theme.selected(fitDisplayWidth(text, this.columns()))
+          }),
+          "",
+          this.theme.muted("  Up/Down move  Enter select  K set/update key  D clear key  Esc back"),
+        ]
+        writeFrame(this.write, lines, "\x1b[?25l")
+      }
+
+      input.on("keypress", onKeypress)
+      output.on("resize", render)
+      signal.addEventListener("abort", onAbort, { once: true })
+      render()
+    })
+  }
+
+  /** 从在线拉取的 models 列表中交互式搜索与选择模型。 */
+  async pickModel(
+    provider: ProviderStatus,
+    models: readonly string[],
+    signal: AbortSignal,
+  ): Promise<string | undefined> {
+    if (!input.isTTY || models.length === 0) return undefined
+
+    let filter = ""
+    let filterCursor = 0
+    let selected = Math.max(0, models.indexOf(provider.model))
+
+    emitKeypressEvents(input)
+    input.setRawMode(true)
+    input.resume()
+
+    return await new Promise<string | undefined>((resolve) => {
+      let settled = false
+      const finish = (value: string | undefined) => {
+        if (settled) return
+        settled = true
+        input.off("keypress", onKeypress)
+        output.off("resize", render)
+        signal.removeEventListener("abort", onAbort)
+        input.setRawMode(false)
+        this.write("\x1b[?25h")
+        resolve(value)
+      }
+      const onAbort = () => finish(undefined)
+
+      const visibleModels = () => {
+        const q = filter.trim().toLowerCase()
+        if (!q) return models
+        return models.filter((id) => id.toLowerCase().includes(q))
+      }
+
+      const onKeypress = (
+        text: string | undefined,
+        key: { name?: string; ctrl?: boolean; meta?: boolean; sequence?: string },
+      ) => {
+        if (isMouseSequence(text, key.sequence)) return
+        if (key.name === "escape" || (key.ctrl && key.name === "c")) {
+          finish(undefined)
+          return
+        }
+
+        const list = visibleModels()
+        if (key.name === "up") {
+          if (list.length > 0) selected = (selected - 1 + list.length) % list.length
+        } else if (key.name === "down") {
+          if (list.length > 0) selected = (selected + 1) % list.length
+        } else if (key.name === "left") {
+          filterCursor = moveCursorLeft(filter, filterCursor)
+        } else if (key.name === "right") {
+          filterCursor = moveCursorRight(filter, filterCursor)
+        } else if (key.name === "backspace") {
+          if (filterCursor > 0) {
+            const start = moveCursorLeft(filter, filterCursor)
+            filter = filter.slice(0, start) + filter.slice(filterCursor)
+            filterCursor = start
+            selected = 0
+          }
+        } else if (key.name === "delete") {
+          if (filterCursor < filter.length) {
+            const end = moveCursorRight(filter, filterCursor)
+            filter = filter.slice(0, filterCursor) + filter.slice(end)
+            selected = 0
+          }
+        } else if (key.name === "return") {
+          const picked = list[selected]
+          if (picked) {
+            finish(picked)
+            return
+          }
+        } else if (text && !key.ctrl && !key.meta && isPrintableText(text)) {
+          filter = filter.slice(0, filterCursor) + text + filter.slice(filterCursor)
+          filterCursor += text.length
+          selected = 0
+        }
+        render()
+      }
+
+      const render = () => {
+        if (settled) return
+        const list = visibleModels()
+        selected = Math.max(0, Math.min(selected, Math.max(0, list.length - 1)))
+        const height = Math.max(4, this.rows() - 9)
+        const start = Math.max(0, Math.min(selected, list.length - height))
+        const visible = list.slice(start, start + height)
+
+        const lines = [
+          "",
+          this.theme.assistant(`  Select model — ${provider.label} (${list.length}/${models.length})`),
+          this.theme.muted(`  Filter: `) + filter,
+          "",
+          ...(visible.length > 0
+            ? visible.map((model, offset) => {
+                const idx = start + offset
+                const isSelected = idx === selected
+                const marker = isSelected ? ">" : " "
+                const suffix = model === provider.model ? " [active]" : ""
+                const line = `  ${marker} ${model}${suffix}`
+                if (!isSelected) return fitDisplayWidth(line, this.columns())
+                return this.theme.selected(fitDisplayWidth(line, this.columns()))
+              })
+            : [this.theme.muted("  No models match current filter.")]),
+          "",
+          this.theme.muted("  Type to filter  Up/Down move  Enter select  Esc back"),
+        ]
+        const column = Math.min(
+          this.columns(),
+          11 + displayWidth(filter.slice(0, filterCursor)),
+        )
+        writeFrame(this.write, lines, `\x1b[3;${column}H\x1b[?25h`)
+      }
+
+      input.on("keypress", onKeypress)
+      output.on("resize", render)
+      signal.addEventListener("abort", onAbort, { once: true })
+      render()
+    })
+  }
+}

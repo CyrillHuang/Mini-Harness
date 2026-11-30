@@ -17,6 +17,16 @@ export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
     description: "Show current session ID, workspace, model, and log path",
   },
   {
+    name: "/provider",
+    usage: "/provider [qwen|deepseek]",
+    description: "Switch LLM provider or configure API key",
+  },
+  {
+    name: "/model",
+    usage: "/model [model-name]",
+    description: "Switch active model for the current provider",
+  },
+  {
     name: "/jobs",
     usage: "/jobs",
     description: "List background jobs in the current session",
