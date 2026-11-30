@@ -33,6 +33,7 @@ export type ToolResult = {
 export type AssistantReply = {
   role: "assistant"
   text: string
+  reasoning?: string
   toolCalls?: ToolCall[]
   usage?: LlmUsage
   finishReason?: string
@@ -42,11 +43,13 @@ export type LlmUsage = {
   inputTokens?: number
   outputTokens?: number
   totalTokens?: number
+  cachedInputTokens?: number
 }
 
 /** LLM 流式输出的一小段增量。 */
 export type LlmDelta = {
   text?: string
+  reasoning?: string
   toolCalls?: Array<{
     index: number
     id?: string

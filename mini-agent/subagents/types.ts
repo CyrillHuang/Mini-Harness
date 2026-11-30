@@ -6,11 +6,6 @@ export type SessionLineage = Readonly<{
   delegationDepth: number
 }>
 
-/** 一次运行中的完整血缘；subagentDepth 不写入 Session。 */
-export type Lineage = Readonly<SessionLineage & {
-  subagentDepth: number
-}>
-
 export type SubagentStopReason =
   | "completed"
   | "aborted"

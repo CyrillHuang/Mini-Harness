@@ -36,26 +36,39 @@ export class PromptService extends Service {
         this.sections.clear()
         this.providers.length = 0
       }
-      }, "prompt registrations")
+    }, "prompt registrations")
 
-    ctx.effect(
-      () => this.section("deployment:persona", 0, options.persona ?? ""),
-      "deployment persona",
-    )
+    if (options.persona?.trim()) {
+      ctx.effect(
+        () => this.section("deployment:persona", 0, options.persona ?? ""),
+        "deployment persona",
+      )
+    }
   }
 
-  /** 注册一段有序 system prompt，返回移除函数。 */
+  /** 注册一段有序 system prompt，返回按引用校验的移除函数。 */
   section(name: string, order: number, text: string): () => void {
     if (this.sections.has(name)) {
       throw new Error(`prompt section already registered: ${name}`)
     }
 
-    this.sections.set(name, { name, order, text })
+    const entry: PromptSection = { name, order, text }
+    this.sections.set(name, entry)
     return () => {
-      if (this.sections.get(name)?.text === text) {
+      if (this.sections.get(name) === entry) {
         this.sections.delete(name)
       }
     }
+  }
+
+  /** 更新或清除一段动态 system prompt（文本为空时移除）。 */
+  setSection(name: string, order: number, text: string | undefined): void {
+    const trimmed = text?.trim()
+    if (!trimmed) {
+      this.sections.delete(name)
+      return
+    }
+    this.sections.set(name, { name, order, text: trimmed })
   }
 
   /** 注册动态工具 schema 来源，返回移除函数。 */
@@ -75,8 +88,14 @@ export class PromptService extends Service {
       .filter((text) => text.length > 0)
       .join("\n\n")
 
-    const tools = this.providers
-      .flatMap((provider) => provider())
+    const uniqueTools = new Map<string, ToolSchema>()
+    for (const provider of this.providers) {
+      for (const tool of provider()) {
+        uniqueTools.set(tool.function.name, tool)
+      }
+    }
+
+    const tools = [...uniqueTools.values()]
       .sort((left, right) => compareNames(left.function.name, right.function.name))
       .map((tool) => ({
         type: "function" as const,

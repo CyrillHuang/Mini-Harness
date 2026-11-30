@@ -7,7 +7,8 @@ export function agentStateDir(env: NodeJS.ProcessEnv = process.env): string {
   if (override) return resolve(override)
 
   if (process.platform === "win32") {
-    return join(env.LOCALAPPDATA ?? homedir(), "mini-agent")
+    const localAppData = env.LOCALAPPDATA?.trim()
+    return join(localAppData || homedir(), "mini-agent")
   }
   if (process.platform === "darwin") {
     return join(homedir(), "Library", "Application Support", "mini-agent")

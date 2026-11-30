@@ -1,4 +1,5 @@
 import { Service, type Context } from "@deepseek-ai/cordis"
+import { errorMessage, readPositiveIntEnv } from "../core/utils.js"
 import { emitSafelyFrom } from "../events.js"
 import { Inbox, type InboxTarget } from "./inbox.js"
 import {
@@ -16,9 +17,10 @@ import {
   type LlmFailure,
 } from "../llm/errors.js"
 import {
-  createTokenMeter,
+  createUsageAnchoredTokenMeter,
   type RequestEnvelope,
   type TokenMeter,
+  type UsageAnchoredTokenMeter,
 } from "../session/token-meter.js"
 import type { AssistantReply, LlmDelta, Message, ToolCall, UserMessage } from "../types.js"
 import type { ToolExecutionResult } from "../types.js"
@@ -78,7 +80,7 @@ declare module "@deepseek-ai/cordis" {
 }
 
 type Phase =
-  | { kind: "idle"; lastTurn: number }
+  | { kind: "idle" }
   | {
       kind: "running"
       abort: AbortController
@@ -142,11 +144,14 @@ export class AgentPlugin extends Service {
   private readonly context: Context
   readonly options: AgentOptions
   private readonly inbox = new Inbox()
-  private phase: Phase = { kind: "idle", lastTurn: 0 }
+  private phase: Phase = { kind: "idle" }
   private activityDone: Promise<void> = Promise.resolve()
   private readonly compactionEnabled: boolean
-  private readonly compactionPolicy: CompactionPolicy
+  private readonly explicitContextWindow?: number
+  private readonly thresholdRatio: number
+  private readonly retainRatio: number
   private readonly tokenMeter: TokenMeter
+  private readonly usageMeter?: UsageAnchoredTokenMeter
 
   constructor(
     ctx: Context,
@@ -158,14 +163,20 @@ export class AgentPlugin extends Service {
     this.context = ctx
     this.options = options
     const compaction = options.compaction
-    const modelInfo = this.readModelInfo()
     this.compactionEnabled = compaction?.enabled ?? true
-    this.compactionPolicy = {
-      contextWindow: compaction?.contextWindow ?? modelInfo.contextWindow ?? readContextWindow(),
-      thresholdRatio: compaction?.thresholdRatio ?? 0.8,
-      retainRatio: compaction?.retainRatio ?? 0.2,
+    this.explicitContextWindow = compaction?.contextWindow
+    this.thresholdRatio = compaction?.thresholdRatio ?? 0.8
+    this.retainRatio = compaction?.retainRatio ?? 0.2
+    if (compaction?.meter) {
+      this.tokenMeter = compaction.meter
+      if ("recordUsage" in compaction.meter) {
+        this.usageMeter = compaction.meter as UsageAnchoredTokenMeter
+      }
+    } else {
+      const anchored = createUsageAnchoredTokenMeter()
+      this.tokenMeter = anchored
+      this.usageMeter = anchored
     }
-    this.tokenMeter = compaction?.meter ?? createTokenMeter()
     this.context.effect(
       () => this.context.on("agent/request-error", (payload, next) =>
         this.handleRequestError(payload, next)),
@@ -175,19 +186,6 @@ export class AgentPlugin extends Service {
 
   get status(): "idle" | "running" {
     return this.phase.kind
-  }
-
-  /** 通过 Context 使用共享的模型和工具服务。 */
-  get llm() {
-    return this.context.llm
-  }
-
-  get toolRegistry() {
-    return this.context.toolRegistry
-  }
-
-  get prompt() {
-    return this.context.prompt
   }
 
   /** 返回当前由 SessionPlugin 选中的会话。 */
@@ -241,7 +239,7 @@ export class AgentPlugin extends Service {
     )
   }
 
-  /** 只调用模型生成摘要，不写入 Session。 */
+  /** 只调用模型生成摘要，不写入 Session；自动截断超大历史防止二次溢出。 */
   async summarizeMessages(
     messages: Message[],
     signal?: AbortSignal,
@@ -251,11 +249,18 @@ export class AgentPlugin extends Service {
     }
 
     signal?.throwIfAborted()
+    const policy = this.currentCompactionPolicy()
+    // 预留系统提示与输出预算，确保待摘要文本不会再次触发 CONTEXT_WINDOW_EXCEEDED。
+    const maxChars = Math.max(2048, Math.floor(policy.contextWindow * 2.5))
+    const transcriptText = truncateSummaryTranscript(
+      formatSummaryTranscript(messages),
+      maxChars,
+    )
     const transcript: UserMessage[] = [{
       role: "user",
-      text: formatSummaryTranscript(messages),
+      text: transcriptText,
     }]
-    const reply = await this.llm.request(
+    const reply = await this.context.llm.request(
       this.options.provider,
       transcript,
       [],
@@ -306,7 +311,7 @@ export class AgentPlugin extends Service {
     return this.inbox.pending(target)
   }
 
-  /** 执行一次非流式模型工作。 */
+  /** 执行单步模型推理及对应工具调用（支持流式与非流式）。 */
   private async step(): Promise<StepResult> {
     if (this.phase.kind !== "running") {
       throw new Error("agent step requires a running phase")
@@ -316,9 +321,10 @@ export class AgentPlugin extends Service {
     const step = this.phase.step
     this.phase.abort.signal.throwIfAborted()
 
-    const assembly = this.prompt.assemble()
+    const assembly = this.context.prompt.assemble()
+    const envelope = this.requestEnvelope(assembly.system, assembly.tools)
     const messages = await this.prepareMessages(assembly.system, assembly.tools)
-    const reply = await this.requestReply(
+    const { reply, sentMessages } = await this.requestReply(
       messages,
       assembly.tools,
       assembly.system,
@@ -326,37 +332,70 @@ export class AgentPlugin extends Service {
       step,
     )
     this.phase.abort.signal.throwIfAborted()
-    await this.session.append({
-      type: "assistant/message",
-      data: reply,
-      surfaceOp: "append",
-    })
 
-    if (reply.finishReason === "length") return { kind: "max-tokens" }
+    if (reply.usage?.inputTokens !== undefined) {
+      this.usageMeter?.recordUsage({
+        envelope,
+        messages: sentMessages,
+        inputTokens: reply.usage.inputTokens,
+      })
+    }
+
+    // 先校验协议错误，避免把不可执行的残缺消息写入 Session 日志。
     if (reply.finishReason === "content_filter") {
       throw new Error("LLM stopped because of content filtering")
     }
     if (reply.finishReason === "tool_calls" && !reply.toolCalls?.length) {
       throw new Error("LLM ended with tool_calls but returned no tool calls")
     }
-    if (!reply.toolCalls?.length) return { kind: "completed" }
 
-    await this.executeToolCalls(reply.toolCalls)
+    // 若因 max-tokens 截断，剥离未完成的 toolCalls，防止会话出现悬空 tool_call_id。
+    const persistedReply: AssistantReply = reply.finishReason === "length" && reply.toolCalls?.length
+      ? {
+          role: "assistant",
+          text: reply.text,
+          ...(reply.usage ? { usage: reply.usage } : {}),
+          ...(reply.finishReason ? { finishReason: reply.finishReason } : {}),
+        }
+      : reply
+
+    await this.session.append({
+      type: "assistant/message",
+      data: persistedReply,
+      surfaceOp: "append",
+    })
+
+    if (persistedReply.finishReason === "length") return { kind: "max-tokens" }
+    if (!persistedReply.toolCalls?.length) return { kind: "completed" }
+
+    await this.executeToolCalls(persistedReply.toolCalls)
 
     return null
+  }
+
+  private currentCompactionPolicy(): CompactionPolicy {
+    const modelInfo = this.readModelInfo()
+    return {
+      contextWindow:
+        this.explicitContextWindow ??
+        modelInfo.contextWindow ??
+        readPositiveIntEnv(process.env.MINI_AGENT_CONTEXT_WINDOW, 32768),
+      thresholdRatio: this.thresholdRatio,
+      retainRatio: this.retainRatio,
+    }
   }
 
   /** 请求模型前按 Token 压力压缩旧 surface。 */
   private async prepareMessages(
     system: string,
-    tools: ReturnType<typeof this.prompt.assemble>["tools"],
+    tools: ReturnType<typeof this.context.prompt.assemble>["tools"],
   ): Promise<Message[]> {
     if (!this.compactionEnabled) return this.session.messages()
 
     const envelope = this.requestEnvelope(system, tools)
     const plan = this.session.planCompaction(
       "pressure",
-      this.compactionPolicy,
+      this.currentCompactionPolicy(),
       this.tokenMeter,
       envelope,
     )
@@ -368,7 +407,7 @@ export class AgentPlugin extends Service {
 
   private requestEnvelope(
     system: string,
-    tools: ReturnType<typeof this.prompt.assemble>["tools"],
+    tools: ReturnType<typeof this.context.prompt.assemble>["tools"],
   ): RequestEnvelope {
     const modelInfo = this.readModelInfo()
     return {
@@ -382,11 +421,11 @@ export class AgentPlugin extends Service {
   /** 请求失败时交给 waterfall 决定是否压缩后重试。 */
   private async requestReply(
     initialMessages: Message[],
-    tools: ReturnType<typeof this.prompt.assemble>["tools"],
+    tools: ReturnType<typeof this.context.prompt.assemble>["tools"],
     system: string,
     turn: number,
     step: number,
-  ): Promise<AssistantReply> {
+  ): Promise<{ reply: AssistantReply; sentMessages: Message[] }> {
     if (this.phase.kind !== "running") {
       throw new Error("agent request requires a running phase")
     }
@@ -395,15 +434,16 @@ export class AgentPlugin extends Service {
     let retryCount = 0
     while (true) {
       try {
-        return this.llm.supportsStream(this.options.provider)
+        const reply = this.context.llm.supportsStream(this.options.provider)
           ? await this.streamReply(messages, tools, system)
-          : await this.llm.request(
+          : await this.context.llm.request(
               this.options.provider,
               messages,
               tools,
               this.phase.abort.signal,
               system,
             )
+        return { reply, sentMessages: messages }
       } catch (error) {
         // 流式请求可能已经显示了部分 delta；失败后这些内容不属于最终回复。
         emitSafelyFrom(
@@ -456,7 +496,7 @@ export class AgentPlugin extends Service {
 
     const plan = this.session.planCompaction(
       "context-overflow",
-      this.compactionPolicy,
+      this.currentCompactionPolicy(),
       this.tokenMeter,
       payload.envelope,
     )
@@ -475,7 +515,7 @@ export class AgentPlugin extends Service {
 
   private readModelInfo(): LlmModelInfo {
     try {
-      return this.llm.modelInfo(this.options.provider)
+      return this.context.llm.modelInfo(this.options.provider)
     } catch {
       return { provider: this.options.provider, model: this.options.provider }
     }
@@ -484,7 +524,7 @@ export class AgentPlugin extends Service {
   /** 累积流式增量，结束后还原成完整回复。 */
   private async streamReply(
     messages: Message[],
-    tools: ReturnType<typeof this.prompt.assemble>["tools"],
+    tools: ReturnType<typeof this.context.prompt.assemble>["tools"],
     system: string,
   ): Promise<AssistantReply> {
     if (this.phase.kind !== "running") {
@@ -492,11 +532,12 @@ export class AgentPlugin extends Service {
     }
     const signal = this.phase.abort.signal
     let text = ""
+    let reasoning = ""
     let usage: AssistantReply["usage"]
     let finishReason: string | undefined
     const toolCalls = new Map<number, ToolCall>()
 
-    for await (const delta of this.llm.stream(
+    for await (const delta of this.context.llm.stream(
       this.options.provider,
       messages,
       tools,
@@ -508,7 +549,10 @@ export class AgentPlugin extends Service {
       if (delta.text) {
         text += delta.text
       }
-      if (delta.usage) usage = delta.usage
+      if (delta.reasoning) {
+        reasoning += delta.reasoning
+      }
+      if (hasUsageValues(delta.usage)) usage = delta.usage
       if (delta.finishReason) finishReason = delta.finishReason
       for (const part of delta.toolCalls ?? []) {
         const current = toolCalls.get(part.index) ?? {
@@ -517,8 +561,8 @@ export class AgentPlugin extends Service {
           arguments: "",
         }
         toolCalls.set(part.index, {
-          id: current.id + (part.id ?? ""),
-          name: current.name + (part.name ?? ""),
+          id: mergeStreamingField(current.id, part.id),
+          name: mergeStreamingField(current.name, part.name),
           arguments: current.arguments + (part.arguments ?? ""),
         })
       }
@@ -530,6 +574,7 @@ export class AgentPlugin extends Service {
     return {
       role: "assistant",
       text,
+      ...(reasoning.length > 0 ? { reasoning } : {}),
       ...(orderedToolCalls.length ? { toolCalls: orderedToolCalls } : {}),
       ...(usage ? { usage } : {}),
       ...(finishReason ? { finishReason } : {}),
@@ -584,8 +629,8 @@ export class AgentPlugin extends Service {
     )
     await scheduleToolCalls(calls, {
       maxParallel: this.options.maxParallelTools ?? 4,
-      executionMode: (call) => this.toolRegistry.executionMode(call),
-      run: (call) => this.toolRegistry.execute(call, {
+      executionMode: (call) => this.context.toolRegistry.executionMode(call),
+      run: (call) => this.context.toolRegistry.execute(call, {
         signal: phase.abort.signal,
         cwd: this.session.cwd,
       }),
@@ -613,12 +658,13 @@ export class AgentPlugin extends Service {
     let reason: TurnEndReason = { kind: "completed" }
     let target: InboxTarget = "next-turn"
     let finished = false
+    const maxSteps = this.options.maxSteps ?? 8
 
     await this.session.append({ type: "turn/start", data: { turn } })
     emitSafelyFrom(this.context, this, "agent/turn-start", { turn })
 
     try {
-      for (let count = 0; count < (this.options.maxSteps ?? 8); count += 1) {
+      for (let count = 0; count < maxSteps; count += 1) {
         phase.abort.signal.throwIfAborted()
         const messages = this.claim(target)
         const step = phase.step + 1
@@ -658,7 +704,7 @@ export class AgentPlugin extends Service {
         try {
           result = await this.step()
         } finally {
-          await this.session.append({ type: "step/end", data: { turn, step } })
+          await this.session.append({ type: "step/end", data: { turn, step } }).catch(() => undefined)
         }
 
         if (result?.kind === "max-tokens") {
@@ -675,7 +721,7 @@ export class AgentPlugin extends Service {
       }
 
       if (!finished) {
-        throw new Error(`Agent exceeded maximum steps: ${this.options.maxSteps ?? 8}`)
+        throw new Error(`Agent exceeded maximum steps: ${maxSteps}`)
       }
 
       return this.pending("next-turn") > 0
@@ -688,7 +734,7 @@ export class AgentPlugin extends Service {
       } else {
         reason = {
           kind: "error",
-          error: error instanceof Error ? error.message : String(error),
+          error: errorMessage(error),
         }
         emitSafelyFrom(this.context, this, "agent/error", {
           turn,
@@ -698,7 +744,7 @@ export class AgentPlugin extends Service {
       }
       throw error
     } finally {
-      await this.session.append({ type: "turn/end", data: { turn, reason } })
+      await this.session.append({ type: "turn/end", data: { turn, reason } }).catch(() => undefined)
       emitSafelyFrom(this.context, this, "agent/turn-end", { turn, reason })
     }
   }
@@ -720,14 +766,10 @@ export class AgentPlugin extends Service {
   /** 释放当前 driver，并把状态恢复为空闲。 */
   private releaseDriver(running: RunningPhase): void {
     if (this.phase !== running) return
-    this.phase = {
-      kind: "idle",
-      lastTurn: Math.max(running.turn, this.session.lastTurn()),
-    }
+    this.phase = { kind: "idle" }
   }
 
   /** 只在 Agent 空闲时启动 driver，并保存可等待的活动 Promise。 */
-  /** kick成功则返回resolve否则reject */
   private wakeDriver(): void {
     if (this.phase.kind !== "idle") return
 
@@ -736,11 +778,10 @@ export class AgentPlugin extends Service {
 
     const activity = Promise.withResolvers<void>()
     this.activityDone = activity.promise
-    void this.kick(running).then(activity.resolve, activity.reject)
+    void this.kick(running).finally(activity.resolve)
   }
 
   /** 等待当前活动；活动结束时若有新活动，则继续等待。 */
-  /** 本质是followup可能多次触发，不能是async，所以需要whenIdle等待agent空闲 */
   async whenIdle(): Promise<void> {
     let activity: Promise<void>
     do {
@@ -761,21 +802,21 @@ export class AgentPlugin extends Service {
       if (this.pending() > 0) this.wakeDriver()
     }
   }
-
 }
 
-function readContextWindow(): number {
-  const value = Number(process.env.MINI_AGENT_CONTEXT_WINDOW ?? "32768")
-  return Number.isSafeInteger(value) && value > 0 ? value : 32768
+function mergeStreamingField(current: string, incoming: string | undefined): string {
+  if (!incoming) return current
+  if (current === incoming) return current
+  return current + incoming
 }
 
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message
-  if (error && typeof error === "object" && "message" in error &&
-    typeof error.message === "string") {
-    return error.message
-  }
-  return String(error)
+function hasUsageValues(usage: AssistantReply["usage"]): boolean {
+  if (!usage) return false
+  return (
+    usage.inputTokens !== undefined ||
+    usage.outputTokens !== undefined ||
+    usage.totalTokens !== undefined
+  )
 }
 
 function formatSummaryTranscript(messages: readonly Message[]): string {
@@ -793,4 +834,15 @@ function formatSummaryTranscript(messages: readonly Message[]): string {
 
     return `[tool result ${message.toolCallId}]\n${message.isError ? "Error: " : ""}${message.text}`
   }).join("\n\n")
+}
+
+function truncateSummaryTranscript(transcript: string, maxChars: number): string {
+  if (transcript.length <= maxChars) return transcript
+  const headChars = Math.floor(maxChars * 0.4)
+  const tailChars = maxChars - headChars
+  return (
+    transcript.slice(0, headChars) +
+    `\n\n[... ${transcript.length - maxChars} characters omitted for compaction summary ...]\n\n` +
+    transcript.slice(transcript.length - tailChars)
+  )
 }

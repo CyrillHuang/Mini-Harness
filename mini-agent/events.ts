@@ -1,15 +1,6 @@
 import type { Context } from "@deepseek-ai/cordis"
 
-/** 安全通知观察器；观察器失败只记录警告，不影响主流程。 */
-export function emitSafely(
-  ctx: Context,
-  name: string,
-  ...args: unknown[]
-): void {
-  emitSafelyFrom(ctx, undefined, name, ...args)
-}
-
-/** 按 Cordis 服务作用域通知观察器。 */
+/** 按 Cordis 服务作用域安全通知观察器；观察器失败只记录警告，不影响主流程。 */
 export function emitSafelyFrom(
   ctx: Context,
   source: object | undefined,

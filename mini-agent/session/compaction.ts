@@ -1,3 +1,4 @@
+import { isMessage } from "../core/utils.js"
 import type { Message } from "../types.js"
 import {
   deriveSurfaceEntries,
@@ -37,7 +38,7 @@ export function planCompaction(
   const surface = deriveSurfaceEntries(entries)
   if (surface.length === 0) return null
 
-  const pairing = validateToolCallPairs(entries)
+  const pairing = validateToolCallPairs(entries, surface)
   ensurePairingIsSafe(pairing)
   if (pairing.pendingCallSeqs.length > 0) return null
 
@@ -67,12 +68,24 @@ export function planCompaction(
     cut = surface.length - 1
   }
 
-  // 如果切点位于工具调用和结果之间，扩展压缩范围直到结果。
-  for (const pair of pairing.pairs) {
-    const callIndex = surface.findIndex((entry) => entry.seq === pair.callSeq)
-    const resultIndex = surface.findIndex((entry) => entry.seq === pair.resultSeq)
-    if (callIndex >= 0 && resultIndex >= 0 && callIndex < cut && resultIndex >= cut) {
-      cut = resultIndex + 1
+  const indexBySeq = new Map(surface.map((entry, idx) => [entry.seq, idx]))
+
+  // 迭代至不动点：如果切点位于任意工具调用和结果之间，扩展压缩范围直到结果之后。
+  let expanded = true
+  while (expanded) {
+    expanded = false
+    for (const pair of pairing.pairs) {
+      const callIndex = indexBySeq.get(pair.callSeq)
+      const resultIndex = indexBySeq.get(pair.resultSeq)
+      if (
+        callIndex !== undefined &&
+        resultIndex !== undefined &&
+        callIndex < cut &&
+        resultIndex >= cut
+      ) {
+        cut = resultIndex + 1
+        expanded = true
+      }
     }
   }
 
@@ -84,8 +97,8 @@ export function planCompaction(
       ? undefined
       : pairing.pairs.find((candidate) => candidate.resultSeq === last.seq)
     if (pair) {
-      const callIndex = surface.findIndex((entry) => entry.seq === pair.callSeq)
-      if (callIndex > 0) cut = callIndex
+      const callIndex = indexBySeq.get(pair.callSeq)
+      if (callIndex !== undefined && callIndex > 0) cut = callIndex
     }
   }
 
@@ -136,18 +149,4 @@ function validatePolicy(policy: CompactionPolicy): void {
   if (!Number.isFinite(policy.retainRatio) || policy.retainRatio < 0 || policy.retainRatio > 1) {
     throw new Error("retainRatio must be between 0 and 1")
   }
-}
-
-function isMessage(value: unknown): value is Message {
-  if (!value || typeof value !== "object") return false
-  const candidate = value as Record<string, unknown>
-  if (candidate.role === "user" || candidate.role === "assistant") {
-    return typeof candidate.text === "string"
-  }
-  return (
-    candidate.role === "tool" &&
-    typeof candidate.toolCallId === "string" &&
-    typeof candidate.text === "string" &&
-    typeof candidate.isError === "boolean"
-  )
 }

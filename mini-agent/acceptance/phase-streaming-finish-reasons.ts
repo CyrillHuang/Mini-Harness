@@ -1,15 +1,22 @@
+import "./isolated-home.js"
 import { Context } from "@deepseek-ai/cordis"
 import { AgentPlugin } from "../agent/service.js"
 import { llmPlugin } from "../llm/service.js"
-import { promptPlugin } from "../prompt/plugin.js"
+import { PromptService } from "../prompt/service.js"
+import { SessionPlugin } from "../session/service.js"
+import { approvalPlugin } from "../tools/approval.js"
 import { toolRegistryPlugin } from "../tools/registry.js"
 import type { LlmDelta } from "../types.js"
 
 async function run(deltas: LlmDelta[]) {
   const context = new Context()
-  await context.plugin(promptPlugin)
+  await context.plugin(SessionPlugin)
+  await context.plugin(PromptService)
   await context.plugin(llmPlugin)
+  await context.plugin(approvalPlugin)
   await context.plugin(toolRegistryPlugin)
+  const session = context.sessions.create({ cwd: process.cwd(), name: "streaming-finish-reasons" })
+  context.sessions.select(session.sessionId)
   context.llm.registerAdapter("test", {
     async *stream(): AsyncGenerator<LlmDelta> {
       for (const delta of deltas) yield delta

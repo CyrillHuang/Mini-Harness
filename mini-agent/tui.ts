@@ -4,6 +4,7 @@ import { stdin as input, stdout as output } from "node:process"
 import { Service, type Context } from "@deepseek-ai/cordis"
 import { TuiRenderer } from "./tui/renderer.js"
 import { TuiState } from "./tui/state.js"
+import { isMouseSequence } from "./tui/terminal.js"
 import { createTuiTheme } from "./tui/theme.js"
 import { SessionPicker } from "./tui/session-picker.js"
 import { WorkspacePicker } from "./tui/workspace-picker.js"
@@ -15,23 +16,18 @@ declare module "@deepseek-ai/cordis" {
   }
 }
 
-function isMouseSequence(text: string | undefined, sequence?: string): boolean {
-  if (sequence?.includes("\x1b[<")) return true
-  if (!text) return false
-  if (text.includes("\x1b[<")) return true
-  // 鼠标报告被 readline 拆开后只剩数字和分号，末尾不一定有 M/m。
-  return /^[0-9;Mm]+$/.test(text) && text.includes(";") && text.length >= 5
+type PendingApprovalItem = {
+  request: ApprovalRequest
+  resolve: (outcome: ApprovalOutcome) => void
 }
 
 /** 负责终端输入、Agent 调用和结果展示。 */
 export class TuiPlugin extends Service {
-  static inject = ["agent", "workspaceRegistry", "sessions"]
+  static inject = ["agent", "workspaceRegistry", "sessions", "jobs"]
 
   private running?: Promise<void>
   private interactive = false
-  private pendingApproval?: {
-    resolve: (outcome: ApprovalOutcome) => void
-  }
+  private readonly approvalQueue: PendingApprovalItem[] = []
   private readonly state = new TuiState()
   private readonly theme = createTuiTheme(Boolean(output.isTTY) && process.env.NO_COLOR === undefined)
   private readonly renderer = new TuiRenderer(
@@ -105,8 +101,24 @@ export class TuiPlugin extends Service {
         }),
         ctx.on("approval/request", (request, next) =>
           this.handleApprovalRequest(request, next)),
+        ctx.on("approval/cancelled", (request) => {
+          const idx = this.approvalQueue.findIndex((item) => item.request.callId === request.callId)
+          if (idx < 0) return
+          const [removed] = this.approvalQueue.splice(idx, 1)
+          removed?.resolve("cancelled")
+          this.syncActiveApproval()
+          if (this.interactive) this.renderer.render(this.state)
+        }),
+        ctx.on("approval/decided", (request, outcome) => {
+          if (!this.interactive) return
+          this.state.recordApproval(request.callId, outcome)
+          this.renderer.render(this.state)
+        }),
       ]
-      return () => { for (const dispose of disposers) dispose() }
+      return () => {
+        this.cancelAllApprovals("unavailable")
+        for (const dispose of disposers) dispose()
+      }
     }, "tui event handlers")
   }
 
@@ -122,6 +134,13 @@ export class TuiPlugin extends Service {
   private async runLoop(): Promise<void> {
     const stop = new AbortController()
     const alternateScreen = Boolean(output.isTTY)
+    const onSignal = () => {
+      this.ctx.agent.cancel("signal received")
+      stop.abort()
+    }
+    process.once("SIGTERM", onSignal)
+    process.once("SIGINT", onSignal)
+
     // 清理上一次异常退出可能遗留的鼠标报告模式。
     if (output.isTTY) output.write("\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l")
     if (alternateScreen) output.write("\x1b[?1049h\x1b[2J\x1b[H")
@@ -158,15 +177,16 @@ export class TuiPlugin extends Service {
           this.state.resetSession()
           this.state.setNotice(recoveryNotice)
           const action = await this.runInteractive(stop)
-          await this.ctx.sessions.list(workspace.path)
           if (action === "back") continue
           return
         }
       }
     } finally {
+      process.off("SIGTERM", onSignal)
+      process.off("SIGINT", onSignal)
       if (input.isTTY) input.setRawMode(false)
       input.pause()
-      if (output.isTTY) output.write("\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l")
+      if (output.isTTY) output.write("\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?25h")
       if (alternateScreen) output.write("\x1b[?1049l")
     }
   }
@@ -191,20 +211,25 @@ export class TuiPlugin extends Service {
     ) => {
       if (isMouseSequence(text, key.sequence)) return
       if (key.ctrl && key.name === "c") {
-        if (this.pendingApproval) {
-          this.resolveApproval("cancelled")
+        if (this.approvalQueue.length > 0) {
+          this.resolveCurrentApproval("cancelled")
           if (this.state.running) this.ctx.agent.cancel("approval cancelled")
           return
         }
-        if (this.state.running) this.ctx.agent.cancel("user stopped")
+        if (this.state.running) {
+          this.ctx.agent.cancel("user stopped")
+          return
+        }
+        // 空闲时按 Ctrl+C 直接退出。
+        interactionStop.abort()
         return
       }
-      if (this.pendingApproval) {
+      if (this.approvalQueue.length > 0) {
         if (key.name === "escape") {
-          this.resolveApproval("cancelled")
+          this.resolveCurrentApproval("cancelled")
         } else if (key.name === "return" && !key.shift) {
-          if (this.state.approvalInput === "y") this.resolveApproval("allowed-once")
-          else if (this.state.approvalInput === "n") this.resolveApproval("rejected")
+          if (this.state.approvalInput === "y") this.resolveCurrentApproval("allowed-once")
+          else if (this.state.approvalInput === "n") this.resolveCurrentApproval("rejected")
         } else if (key.ctrl && key.name === "e") {
           this.toggleApprovalTool()
         } else if (key.name === "backspace" || key.name === "delete") {
@@ -235,8 +260,12 @@ export class TuiPlugin extends Service {
           else if (command && !this.handleViewCommand(command)) void this.submit(command)
         }
       } else if (key.name === "escape" && !this.state.running) {
-        action = "back"
-        interactionStop.abort()
+        if (this.hasActiveJobs()) {
+          this.state.setNotice("Cannot switch sessions while background jobs are running.")
+        } else {
+          action = "back"
+          interactionStop.abort()
+        }
       } else if (text && !key.ctrl) {
         this.state.insert(text)
       }
@@ -252,7 +281,7 @@ export class TuiPlugin extends Service {
         else interactionStop.signal.addEventListener("abort", () => resolve(), { once: true })
       })
     } finally {
-      if (this.pendingApproval) this.resolveApproval("cancelled")
+      this.cancelAllApprovals("cancelled")
       this.interactive = false
       input.off("keypress", onKeypress)
       output.off("resize", onResize)
@@ -261,36 +290,52 @@ export class TuiPlugin extends Service {
     return action
   }
 
+  private hasActiveJobs(): boolean {
+    return this.ctx.jobs.list().some((job) => job.status === "running" || job.status === "stopping")
+  }
+
   private async handleApprovalRequest(
     request: ApprovalRequest,
     next: () => Promise<unknown>,
   ): Promise<unknown> {
-    if (!this.interactive || this.pendingApproval) return next()
+    if (!this.interactive) return next()
 
     return new Promise<ApprovalOutcome>((resolve) => {
-      this.pendingApproval = { resolve }
-      this.state.setApproval(request)
+      this.approvalQueue.push({ request, resolve })
+      this.syncActiveApproval()
       this.renderer.render(this.state)
     })
   }
 
-  private resolveApproval(outcome: ApprovalOutcome): void {
-    const pending = this.pendingApproval
-    if (!pending) return
-    this.state.recordApproval(outcome)
-    this.pendingApproval = undefined
-    this.state.clearApproval()
-    pending.resolve(outcome)
+  private syncActiveApproval(): void {
+    const head = this.approvalQueue[0]
+    this.state.setApproval(head?.request, this.approvalQueue.length)
+  }
+
+  private resolveCurrentApproval(outcome: ApprovalOutcome): void {
+    const current = this.approvalQueue.shift()
+    if (!current) return
+    this.state.recordApproval(current.request.callId, outcome)
+    this.syncActiveApproval()
+    current.resolve(outcome)
     this.renderer.render(this.state)
   }
 
+  private cancelAllApprovals(outcome: ApprovalOutcome): void {
+    while (this.approvalQueue.length > 0) {
+      const item = this.approvalQueue.shift()
+      item?.resolve(outcome)
+    }
+    this.state.clearApproval()
+  }
+
   private async submit(userText: string): Promise<void> {
+    this.state.setNotice(undefined)
     this.state.begin(userText, this.ctx.agent.session.entries())
     this.renderer.render(this.state)
     try {
-      const result = await this.ctx.agent.run({ userText })
+      await this.ctx.agent.run({ userText })
       this.syncState()
-      this.state.finish(result.reason)
     } catch (error) {
       this.state.finish({ kind: "error", error: String(error) })
     }
@@ -354,17 +399,14 @@ export class TuiPlugin extends Service {
     const match = /^\/expand\s+(\d+)$/.exec(command)
     if (!match) return false
     const index = Number(match[1]) - 1
-    const calls = this.state.messages.flatMap((message) =>
-      message.role === "assistant" ? message.toolCalls ?? [] : [],
-    )
-    const call = calls[index]
+    const call = this.toolCalls()[index]
     if (!call) {
-      console.error("Unknown tool number.")
+      this.state.setNotice(`Unknown tool number: ${match[1]}`)
+      this.renderer.render(this.state)
       return true
     }
     this.state.toggleTool(call.id)
     this.renderer.render(this.state)
     return true
   }
-
 }

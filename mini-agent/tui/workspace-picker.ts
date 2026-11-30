@@ -1,7 +1,15 @@
 import { readdir } from "node:fs/promises"
 import { emitKeypressEvents } from "node:readline"
-import { stdin as input } from "node:process"
+import { stdin as input, stdout as output } from "node:process"
 import path from "node:path"
+import {
+  displayWidth,
+  fitDisplayWidth,
+  isMouseSequence,
+  isPrintableText,
+  moveCursorLeft,
+  moveCursorRight,
+} from "./terminal.js"
 import type { TuiTheme } from "./theme.js"
 
 /** 用键盘浏览目录并选择工作区。 */
@@ -23,11 +31,14 @@ export class WorkspacePicker {
     let filter = ""
     let selected = 0
     let notice = ""
+    let refreshSeq = 0
 
     const refresh = async (directory: string, nextFilter = "") => {
+      const seq = ++refreshSeq
       try {
+        const children = await readdir(directory, { withFileTypes: true })
+        if (seq !== refreshSeq) return
         currentPath = directory
-        const children = await readdir(currentPath, { withFileTypes: true })
         entries = ["..", ...children
           .filter((entry) => entry.isDirectory())
           .map((entry) => entry.name)
@@ -36,6 +47,7 @@ export class WorkspacePicker {
         selected = Math.min(selected, Math.max(0, entries.length - 1))
         notice = ""
       } catch (error) {
+        if (seq !== refreshSeq) return
         entries = [".."]
         filter = nextFilter
         selected = 0
@@ -63,9 +75,12 @@ export class WorkspacePicker {
       const finish = (value: string | undefined) => {
         if (settled) return
         settled = true
+        refreshSeq += 1
         input.off("keypress", onKeypress)
+        output.off("resize", render)
         signal.removeEventListener("abort", onAbort)
         input.setRawMode(false)
+        this.write("\x1b[?25h")
         resolve(value)
       }
       const onAbort = () => finish(undefined)
@@ -79,7 +94,11 @@ export class WorkspacePicker {
         const entry = visibleEntries()[selected]
         return entry && entry !== ".." ? path.join(currentPath, entry) : currentPath
       }
-      const onKeypress = (text: string | undefined, key: { name?: string; ctrl?: boolean }) => {
+      const onKeypress = (
+        text: string | undefined,
+        key: { name?: string; ctrl?: boolean; meta?: boolean; sequence?: string },
+      ) => {
+        if (isMouseSequence(text, key.sequence)) return
         if (key.name === "escape" || (key.ctrl && key.name === "c")) {
           finish(undefined)
           return
@@ -87,19 +106,21 @@ export class WorkspacePicker {
         const list = visibleEntries()
         if (key.name === "up") selected = Math.max(0, selected - 1)
         else if (key.name === "down") selected = Math.min(list.length - 1, selected + 1)
-        else if (key.name === "left") pathCursor = Math.max(0, pathCursor - 1)
-        else if (key.name === "right") pathCursor = Math.min(pathBuffer.length, pathCursor + 1)
+        else if (key.name === "left") pathCursor = moveCursorLeft(pathBuffer, pathCursor)
+        else if (key.name === "right") pathCursor = moveCursorRight(pathBuffer, pathCursor)
         else if (key.name === "backspace") {
           if (pathCursor > 0) {
-            pathBuffer = pathBuffer.slice(0, pathCursor - 1) + pathBuffer.slice(pathCursor)
-            pathCursor -= 1
-            void previewPath().then(render)
+            const start = moveCursorLeft(pathBuffer, pathCursor)
+            pathBuffer = pathBuffer.slice(0, start) + pathBuffer.slice(pathCursor)
+            pathCursor = start
+            void previewPath().then(() => { if (!settled) render() })
             return
           }
         } else if (key.name === "delete") {
           if (pathCursor < pathBuffer.length) {
-            pathBuffer = pathBuffer.slice(0, pathCursor) + pathBuffer.slice(pathCursor + 1)
-            void previewPath().then(render)
+            const end = moveCursorRight(pathBuffer, pathCursor)
+            pathBuffer = pathBuffer.slice(0, pathCursor) + pathBuffer.slice(end)
+            void previewPath().then(() => { if (!settled) render() })
             return
           }
         } else if (key.name === "return") {
@@ -109,7 +130,7 @@ export class WorkspacePicker {
             currentPath = candidate
             pathBuffer = directoryPath(currentPath)
             pathCursor = pathBuffer.length
-            void refresh(currentPath).then(render)
+            void refresh(currentPath).then(() => { if (!settled) render() })
             return
           }
           const entry = list[selected]
@@ -119,28 +140,29 @@ export class WorkspacePicker {
               currentPath = parent
               pathBuffer = directoryPath(currentPath)
               pathCursor = pathBuffer.length
-              void refresh(currentPath).then(render)
+              void refresh(currentPath).then(() => { if (!settled) render() })
               return
             }
           } else if (entry) {
             currentPath = path.join(currentPath, entry)
             pathBuffer = directoryPath(currentPath)
             pathCursor = pathBuffer.length
-            void refresh(currentPath).then(render)
+            void refresh(currentPath).then(() => { if (!settled) render() })
             return
           }
         } else if (key.name === "tab") {
           finish(selectedPath())
           return
-        } else if (text && !key.ctrl && /^[\x20-\x7e]+$/.test(text)) {
+        } else if (text && !key.ctrl && !key.meta && isPrintableText(text)) {
           pathBuffer = pathBuffer.slice(0, pathCursor) + text + pathBuffer.slice(pathCursor)
           pathCursor += text.length
-          void previewPath().then(render)
+          void previewPath().then(() => { if (!settled) render() })
           return
         }
         render()
       }
       const render = () => {
+        if (settled) return
         const list = visibleEntries()
         const height = Math.max(4, this.rows() - 8)
         const start = Math.max(0, Math.min(selected, list.length - height))
@@ -154,8 +176,7 @@ export class WorkspacePicker {
             const marker = start + index === selected ? ">" : " "
             const line = `  ${marker} ${entry}${entry === ".." ? "" : "/"}`
             if (start + index !== selected) return line
-            const padded = fitDisplayWidth(line, this.columns())
-            return process.env.NO_COLOR === undefined ? "\x1b[7m" + padded + "\x1b[0m" : padded
+            return this.theme.selected(fitDisplayWidth(line, this.columns()))
           }),
         ]
         if (notice) lines.push("", this.theme.error("  " + notice))
@@ -164,35 +185,14 @@ export class WorkspacePicker {
           this.columns(),
           9 + displayWidth(pathBuffer.slice(0, pathCursor)),
         )
-        this.write("\x1b[2J\x1b[H" + lines.join("\n") + `\x1b[3;${column}H`)
+        this.write("\x1b[2J\x1b[H" + lines.join("\n") + `\x1b[?25h\x1b[3;${column}H`)
       }
       input.on("keypress", onKeypress)
+      output.on("resize", render)
       signal.addEventListener("abort", onAbort, { once: true })
       render()
     })
   }
-}
-
-function displayWidth(text: string): number {
-  let width = 0
-  for (const character of text) {
-    const codePoint = character.codePointAt(0) ?? 0
-    width += codePoint >= 0x1100 ? 2 : 1
-  }
-  return width
-}
-
-function fitDisplayWidth(text: string, width: number): string {
-  const target = Math.max(0, width)
-  let result = ""
-  let used = 0
-  for (const character of text) {
-    const characterWidth = displayWidth(character)
-    if (used + characterWidth > target) break
-    result += character
-    used += characterWidth
-  }
-  return result + " ".repeat(target - used)
 }
 
 function directoryPath(value: string): string {

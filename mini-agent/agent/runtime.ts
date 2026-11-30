@@ -1,7 +1,7 @@
 import type { Context, Fiber } from "@deepseek-ai/cordis"
 import { JobService } from "../jobs/service.js"
 import { jobToolsPlugin } from "../jobs/plugin.js"
-import { promptPlugin } from "../prompt/plugin.js"
+import { PromptService } from "../prompt/service.js"
 import { SessionPlugin } from "../session/service.js"
 import { approvalPlugin } from "../tools/approval.js"
 import { basicToolsPlugin } from "../tools/basic.js"
@@ -53,7 +53,7 @@ export async function installAgentRuntime(
 
   try {
     await install(ctx.plugin(SessionPlugin))
-    await install(ctx.plugin(promptPlugin))
+    await install(ctx.plugin(PromptService))
     await install(ctx.plugin(approvalPlugin))
     await install(ctx.plugin(toolRegistryPlugin))
     await install(ctx.plugin(toolPolicyPlugin))
@@ -90,6 +90,14 @@ export async function installAgentRuntime(
       if (disposed) return
       disposed = true
       const errors: unknown[] = []
+      // 先中止正在运行的 Agent 与后台任务并等待收敛，再关闭 Session 存储。
+      try {
+        runtimeContext.agent.cancel("runtime disposed")
+        await runtimeContext.jobs.close()
+        await runtimeContext.agent.whenIdle()
+      } catch (error) {
+        errors.push(error)
+      }
       try {
         await runtimeContext.sessions.close()
       } catch (error) {

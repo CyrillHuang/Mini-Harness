@@ -1,4 +1,5 @@
 import type { Context } from "@deepseek-ai/cordis"
+import { positiveInteger } from "../core/utils.js"
 import type { Tool } from "../types.js"
 
 type JobControlArgs = {
@@ -114,8 +115,12 @@ export const jobToolsPlugin = {
           + "Before answering, collect relevant jobs with job_output or stop unneeded jobs with job_kill.",
       )
       const removeListener = ctx.jobs.onDone((job, owner) => {
-        const notice = `Background job ${job.id} (${job.label}) finished with status ${job.status}. Use job_output to read its output.`
         if (!owner) return
+        // 避免用户已切换到其他会话时把旧后台任务通知错注入到新会话。
+        const currentSessionId = ctx.sessions.currentOrUndefined()?.sessionId
+        if (currentSessionId !== owner.sessionId) return
+
+        const notice = `Background job ${job.id} (${job.label}) finished with status ${job.status}. Use job_output to read its output.`
         if (owner.status === "running") {
           owner.inject(notice)
           return
@@ -135,6 +140,7 @@ export const jobToolsPlugin = {
       })
 
       return () => {
+        wakeCounts.clear()
         removeResetListener()
         removeListener()
         removeGuidance()
@@ -142,11 +148,4 @@ export const jobToolsPlugin = {
       }
     }, "background job controls")
   },
-}
-
-function positiveInteger(value: number, name: string): number {
-  if (!Number.isSafeInteger(value) || value < 1) {
-    throw new Error(`${name} must be a positive integer`)
-  }
-  return value
 }

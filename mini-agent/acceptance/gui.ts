@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Context } from "@deepseek-ai/cordis"
 import { installAgentRuntime } from "../agent/runtime.js"
-import { workspacePlugin } from "../core/workspace.js"
+import { WorkspaceRegistry } from "../core/workspace.js"
 import { llmPlugin } from "../llm/service.js"
 import { SubagentService } from "../subagents/service.js"
 import { GuiPlugin, type GuiState } from "../gui.js"
@@ -13,7 +13,7 @@ const home = await mkdtemp(join(tmpdir(), "mini-gui-test-"))
 process.env.MINI_AGENT_HOME = home
 const ctx = new Context()
 try {
-  await ctx.plugin(workspacePlugin)
+  await ctx.plugin(WorkspaceRegistry)
   await ctx.plugin(llmPlugin)
   ctx.llm.registerAdapter("test", { async call() { return { role: "assistant", text: "GUI reply", finishReason: "stop" } } })
   await ctx.plugin(SubagentService)
@@ -27,12 +27,16 @@ try {
   }
   assert.equal((await fetch(url)).status, 200)
   assert.equal((await fetch(url + "/api/state", { headers: { Origin: "https://example.org" } })).status, 403)
-  for (const asset of ["/markdown.js", "/vendor/marked.js", "/vendor/purify.js"]) {
+  for (const asset of ["/app.js", "/markdown.js", "/vendor/marked.js", "/vendor/purify.js"]) {
     const response = await fetch(url + asset)
     assert.equal(response.status, 200)
     assert.match(response.headers.get("content-type")!, /javascript/)
     assert.ok((await response.text()).length > 100)
   }
+  const css = await fetch(url + "/app.css")
+  assert.equal(css.status, 200)
+  assert.match(css.headers.get("content-type")!, /text\/css/)
+  assert.equal((await fetch(url + "/api/pet")).status, 404)
   await mkdir(join(home, "candidate-project"))
   const candidates = await fetch(url + "/api/directories?complete=1&path=" + encodeURIComponent(join(home, "candidate"))).then(r => r.json() as Promise<{ directories: string[] }>)
   assert.deepEqual(candidates.directories, ["candidate-project"])

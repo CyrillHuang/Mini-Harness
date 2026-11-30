@@ -1,15 +1,16 @@
+import "./isolated-home.js"
 import { Context } from "@deepseek-ai/cordis"
 import { AgentPlugin } from "../agent/service.js"
 import { llmPlugin } from "../llm/service.js"
 import { approvalPlugin } from "../tools/approval.js"
 import { toolRegistryPlugin } from "../tools/registry.js"
-import { promptPlugin } from "../prompt/plugin.js"
+import { PromptService } from "../prompt/service.js"
 import { SessionPlugin } from "../session/service.js"
 import { createLlmRequestError } from "../llm/errors.js"
 import type { AssistantReply, LlmDelta } from "../types.js"
 
 const context = new Context()
-await context.plugin(promptPlugin)
+await context.plugin(PromptService)
 await context.plugin(llmPlugin)
 await context.plugin(approvalPlugin)
 await context.plugin(toolRegistryPlugin)

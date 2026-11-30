@@ -1,5 +1,7 @@
-import { readdir, readFile, stat, mkdir, writeFile } from "node:fs/promises"
-import { dirname, resolve } from "node:path"
+import { readdir, readFile, stat } from "node:fs/promises"
+import { resolve } from "node:path"
+import { writeJsonAtomic } from "../core/fs-atomic.js"
+import { isSessionLineage } from "../core/utils.js"
 import {
   sessionCatalogPath,
   sessionPath,
@@ -15,11 +17,18 @@ export type SessionSummary = Readonly<{
   filePath: string
   createdAt: number
   updatedAt: number
+  archivedAt?: number
 }>
 
 type CatalogFile = {
   version: 1
   sessions: SessionSummary[]
+}
+
+type FileCacheEntry = {
+  size: number
+  mtimeMs: number
+  summary?: SessionSummary
 }
 
 /** 维护根 Session 摘要索引；子 Agent 通过父 Session 目录查询。 */
@@ -28,6 +37,7 @@ export class SessionCatalog {
   private readonly directory: string
   private readonly env: NodeJS.ProcessEnv
   private readonly records = new Map<string, SessionSummary>()
+  private readonly fileCache = new Map<string, FileCacheEntry>()
   private loaded = false
   private loading?: Promise<void>
   private writing: Promise<void> = Promise.resolve()
@@ -95,7 +105,11 @@ export class SessionCatalog {
 
   private async ensureLoaded(): Promise<void> {
     if (this.loaded) return
-    this.loading ??= this.loadCatalog()
+    if (!this.loading) {
+      this.loading = this.loadCatalog().finally(() => {
+        this.loading = undefined
+      })
+    }
     await this.loading
   }
 
@@ -104,18 +118,23 @@ export class SessionCatalog {
       const source = await readFile(this.filePath, "utf8")
       const value = JSON.parse(source) as Partial<CatalogFile>
       if (value.version !== 1 || !Array.isArray(value.sessions)) {
-        throw new Error(`Invalid Session catalog: ${this.filePath}`)
-      }
-
-      for (const candidate of value.sessions) {
-        const summary = normalizeSummary(candidate)
-        if (summary) this.records.set(summary.id, summary)
+        console.warn(`Rebuilding invalid Session catalog: ${this.filePath}`)
+        this.records.clear()
+      } else {
+        for (const candidate of value.sessions) {
+          const summary = normalizeSummary(candidate)
+          if (summary) this.records.set(summary.id, summary)
+        }
       }
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
-    } finally {
-      this.loaded = true
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== "ENOENT") {
+        // 索引损坏时自动从磁盘 JSONL 重建，不阻断启动。
+        console.warn(`Rebuilding unreadable Session catalog (${this.filePath}): ${String(error)}`)
+        this.records.clear()
+      }
     }
+    this.loaded = true
   }
 
   private async scanDisk(): Promise<boolean> {
@@ -146,17 +165,54 @@ export class SessionCatalog {
     try {
       files = await readdir(this.directory, { withFileTypes: true })
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return []
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        this.fileCache.clear()
+        return []
+      }
       throw error
     }
 
+    const seenPaths = new Set<string>()
     const summaries: SessionSummary[] = []
     for (const file of files) {
       if (!file.isFile() || !file.name.endsWith(".jsonl")) continue
-      const summary = await readSummary(resolve(this.directory, file.name), this.env)
+      const fullPath = resolve(this.directory, file.name)
+      seenPaths.add(fullPath)
+      const summary = await this.readSummaryCached(fullPath)
       if (summary) summaries.push(summary)
     }
+
+    for (const cachedPath of this.fileCache.keys()) {
+      if (!seenPaths.has(cachedPath)) this.fileCache.delete(cachedPath)
+    }
     return summaries
+  }
+
+  private async readSummaryCached(filePath: string): Promise<SessionSummary | undefined> {
+    let fileStat
+    try {
+      fileStat = await stat(filePath)
+    } catch {
+      this.fileCache.delete(filePath)
+      return undefined
+    }
+
+    const cached = this.fileCache.get(filePath)
+    if (
+      cached &&
+      cached.size === fileStat.size &&
+      cached.mtimeMs === fileStat.mtimeMs
+    ) {
+      return cached.summary
+    }
+
+    const summary = await readSummary(filePath, fileStat.mtimeMs, this.env)
+    this.fileCache.set(filePath, {
+      size: fileStat.size,
+      mtimeMs: fileStat.mtimeMs,
+      summary,
+    })
+    return summary
   }
 
   private persist(): Promise<void> {
@@ -167,8 +223,7 @@ export class SessionCatalog {
           left.id.localeCompare(right.id),
         ),
       }
-      await mkdir(dirname(this.filePath), { recursive: true })
-      await writeFile(this.filePath, JSON.stringify(value, null, 2) + "\n", "utf8")
+      await writeJsonAtomic(this.filePath, value)
     })
     this.writing = write.then(() => undefined, () => undefined)
     return write
@@ -177,6 +232,7 @@ export class SessionCatalog {
 
 async function readSummary(
   filePath: string,
+  mtimeMs: number,
   env: NodeJS.ProcessEnv,
 ): Promise<SessionSummary | undefined> {
   let source: string
@@ -232,6 +288,7 @@ async function readSummary(
   if (resolve(filePath) !== resolve(expectedPath)) return undefined
 
   let sessionName = data.sessionName
+  let lastEventTime = time
   for (const line of lines.slice(1)) {
     let next: unknown
     try {
@@ -240,26 +297,24 @@ async function readSummary(
       continue
     }
     if (!next || typeof next !== "object") continue
-    const rename = next as {
+    const entry = next as {
       type?: unknown
+      time?: unknown
       data?: { sessionId?: unknown; sessionName?: unknown }
     }
+    if (typeof entry.time === "number" && Number.isSafeInteger(entry.time) && entry.time > lastEventTime) {
+      lastEventTime = entry.time
+    }
     if (
-      rename.type === "session/rename" &&
-      rename.data?.sessionId === data.sessionId &&
-      typeof rename.data.sessionName === "string" &&
-      rename.data.sessionName.trim().length > 0
+      entry.type === "session/rename" &&
+      entry.data?.sessionId === data.sessionId &&
+      typeof entry.data.sessionName === "string" &&
+      entry.data.sessionName.trim().length > 0
     ) {
-      sessionName = rename.data.sessionName
+      sessionName = entry.data.sessionName
     }
   }
 
-  let fileStat
-  try {
-    fileStat = await stat(filePath)
-  } catch {
-    return undefined
-  }
   return {
     id: data.sessionId,
     name: sessionName,
@@ -270,7 +325,7 @@ async function readSummary(
     delegationDepth: Number(delegationDepth),
     filePath: resolve(filePath),
     createdAt: time,
-    updatedAt: Math.max(time, fileStat.mtimeMs),
+    updatedAt: Math.max(lastEventTime, mtimeMs),
   }
 }
 
@@ -310,12 +365,4 @@ function sameSummary(left: SessionSummary, right: SessionSummary): boolean {
     left.createdAt === right.createdAt &&
     left.updatedAt === right.updatedAt
   )
-}
-
-function isSessionLineage(parentSession: unknown, delegationDepth: unknown): boolean {
-  if (!Number.isSafeInteger(delegationDepth) || Number(delegationDepth) < 0) return false
-  if (parentSession === undefined) return delegationDepth === 0
-  return typeof parentSession === "string" &&
-    parentSession.length > 0 &&
-    Number(delegationDepth) >= 1
 }

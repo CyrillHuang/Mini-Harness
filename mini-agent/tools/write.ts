@@ -1,5 +1,5 @@
-import * as fs from "node:fs"
 import { resolve } from "node:path"
+import { writeFileAtomic } from "../core/fs-atomic.js"
 import type { Tool } from "../types.js"
 
 export function createWriteTool(): Tool {
@@ -8,7 +8,7 @@ export function createWriteTool(): Tool {
       type: "function",
       function: {
         name: "write",
-        description: "Write UTF-8 text to a file.",
+        description: "Write UTF-8 text to a file (creating parent directories automatically).",
         parameters: {
           type: "object",
           properties: {
@@ -20,9 +20,11 @@ export function createWriteTool(): Tool {
         },
       },
     },
-    execute(args, _signal, cwd) {
+    async execute(args, signal, cwd) {
       const { path, content } = args as { path: string; content: string }
-      fs.writeFileSync(resolve(cwd ?? process.cwd(), path), content, "utf8")
+      signal?.throwIfAborted()
+      const filePath = resolve(cwd ?? process.cwd(), path)
+      await writeFileAtomic(filePath, content)
       return "ok"
     },
   }

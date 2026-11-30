@@ -26,10 +26,6 @@ export class Inbox {
     return this.nextTurn.length + this.nextStep.length
   }
 
-  get hasPending(): boolean {
-    return this.pending() > 0
-  }
-
   private queueFor(target: InboxTarget): UserMessage[] {
     return target === "next-turn" ? this.nextTurn : this.nextStep
   }

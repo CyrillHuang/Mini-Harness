@@ -1,4 +1,5 @@
 import { Service, type Context } from "@deepseek-ai/cordis"
+import { errorMessage, positiveInteger } from "../core/utils.js"
 import {
   installAgentRuntime,
   isolateAgentRuntime,
@@ -8,7 +9,7 @@ import type { AgentRunResult } from "../agent/service.js"
 import type { Session } from "../session/session.js"
 import type { ApprovalService } from "../tools/approval.js"
 import type {
-  Lineage,
+  SessionLineage,
   SubagentResult,
   SubagentRun,
   SubagentSetup,
@@ -49,7 +50,6 @@ export class SubagentService extends Service {
 
   readonly maxDepth: number
   private readonly active = new Map<string, ActiveRun>()
-  private readonly activationDepths = new Map<string, number>()
   private readonly pending = new Set<PendingStart>()
   private closed = false
   private closePromise?: Promise<void>
@@ -74,26 +74,19 @@ export class SubagentService extends Service {
     const parentSession = parent.agent.session
     const cwd = parentSession.cwd
     if (!cwd) throw new Error("parent Session has no workspace")
-    // Capture the parent's concrete approval service before entering the child
-    // context. Reading parent.approval lazily from the child callback would
-    // let Cordis rebind the property to the child's isolated service.
+    // 在进入子作用域前捕获父级具体的 ApprovalService，避免 Cordis 重绑定到子服务。
     const parentApproval = parent.get("approval") as ApprovalService | undefined
     if (!parentApproval) throw new Error("parent approval service is unavailable")
 
-    const parentRuntimeDepth = this.activationDepths.get(parentSession.sessionId)
-      ?? parentSession.delegationDepth
-    const lineage: Lineage = {
+    const lineage: SessionLineage = {
       parentSession: parentSession.sessionId,
       delegationDepth: parentSession.delegationDepth + 1,
-      subagentDepth: parentRuntimeDepth + 1,
     }
-    if (
-      lineage.delegationDepth > this.maxDepth
-      || lineage.subagentDepth > this.maxDepth
-    ) {
+    if (lineage.delegationDepth > this.maxDepth) {
       throw new Error(`subagent delegation exceeds max depth ${this.maxDepth}`)
     }
 
+    const childName = options.name?.trim() || "Subagent"
     const controller = new AbortController()
     let removeExternalAbort = () => {}
     if (options.signal) {
@@ -114,46 +107,48 @@ export class SubagentService extends Service {
 
     let runtime: InstalledAgentRuntime | undefined
     let published = false
+    let removeApprovalProxy = () => {}
+    let removeControllerAbort = () => {}
     try {
       const isolated = isolateAgentRuntime(parent)
       runtime = await installAgentRuntime(isolated, { ...parent.agent.options })
       const child = runtime.context
-      // 子 Agent 使用独立的 ApprovalService；把请求显式转发到父服务，
-      // 这样最终仍由父 TUI 决定，而不是在子作用域落入 unavailable。
-      let forwardingApproval = false
-      const removeApprovalProxy = child.on(
+
+      // 子 Agent 通过 parentApproval.ask 转发审批到父级 UI，
+      // 既支持并发请求、不会重入，也不会在父会话重复写入 approval/decided。
+      const forwardingCallIds = new Set<string>()
+      removeApprovalProxy = child.on(
         "approval/request",
         async (request, next) => {
-          // parent.approval.request() dispatches the same event on the shared
-          // Cordis bus. Do not proxy that re-entry back to the parent again;
-          // continue to the actual parent/TUI handler instead.
-          if (forwardingApproval) return next()
-          forwardingApproval = true
+          if (forwardingCallIds.has(request.callId)) return next()
+          forwardingCallIds.add(request.callId)
           try {
-            return await parentApproval.request(request, controller.signal)
+            return await parentApproval.ask(
+              { ...request, subagentName: request.subagentName ?? childName },
+              controller.signal,
+            )
           } finally {
-            forwardingApproval = false
+            forwardingCallIds.delete(request.callId)
           }
         },
       )
+
       const onControllerAbort = () => {
         child.agent.cancel(controller.signal.reason ?? "subagent aborted")
       }
       controller.signal.addEventListener("abort", onControllerAbort, { once: true })
+      removeControllerAbort = () => controller.signal.removeEventListener("abort", onControllerAbort)
+
       await options.setup?.(child, controller.signal)
       controller.signal.throwIfAborted()
       this.assertOpen()
 
       const session = child.sessions.create({
         cwd,
-        name: options.name?.trim() || "Subagent",
-        lineage: {
-          parentSession: lineage.parentSession,
-          delegationDepth: lineage.delegationDepth,
-        },
+        name: childName,
+        lineage,
       })
       child.sessions.select(session.sessionId)
-      this.activationDepths.set(session.sessionId, lineage.subagentDepth)
 
       // 父 Session 持有 child 的持久化目录记录；setup 失败不会留下可发现的 child。
       await parentSession.append({
@@ -167,15 +162,28 @@ export class SubagentService extends Service {
         },
       })
 
+      // 再次检查中止与关闭状态，避免在 append 等待期间出现僵尸子 Agent。
+      if (controller.signal.aborted || this.closed) {
+        await parentSession.append({
+          type: "subagent/settled",
+          data: {
+            childSessionId: session.sessionId,
+            stopReason: "aborted",
+            finishedAt: Date.now(),
+          },
+        }).catch(() => undefined)
+        controller.signal.throwIfAborted()
+        this.assertOpen()
+      }
+
       let cleaned = false
       const cleanup = async (): Promise<void> => {
         if (cleaned) return
         cleaned = true
         removeExternalAbort()
         removeApprovalProxy()
-        controller.signal.removeEventListener("abort", onControllerAbort)
+        removeControllerAbort()
         this.active.delete(session.sessionId)
-        this.activationDepths.delete(session.sessionId)
         await disposeChild(runtime)
       }
       const result = this.runOnce(
@@ -199,6 +207,8 @@ export class SubagentService extends Service {
       return run
     } catch (error) {
       if (!controller.signal.aborted) controller.abort("subagent setup failed")
+      removeApprovalProxy()
+      removeControllerAbort()
       try {
         await disposeChild(runtime)
       } catch (disposeError) {
@@ -309,9 +319,10 @@ function normalizeResult(
   childSessionId: string,
   result: AgentRunResult,
 ): SubagentResult {
-  const toolErrors: SubagentToolError[] = result.messages.flatMap((message) =>
-    message.role === "tool" && message.isError
-      ? [{ toolCallId: message.toolCallId, text: message.text }]
+  // 从完整事件日志（而非压缩后的 surface）提取所有工具失败，避免压缩丢弃错误证据。
+  const toolErrors: SubagentToolError[] = result.session.entries().flatMap((entry) =>
+    entry.type === "tool/result" && entry.data.isError
+      ? [{ toolCallId: entry.data.toolCallId, text: entry.data.text }]
       : [],
   )
   return {
@@ -327,15 +338,4 @@ async function disposeChild(
   runtime?: InstalledAgentRuntime,
 ): Promise<void> {
   await runtime?.dispose()
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
-function positiveInteger(value: number, name: string): number {
-  if (!Number.isSafeInteger(value) || value < 1) {
-    throw new Error(`${name} must be a positive integer`)
-  }
-  return value
 }

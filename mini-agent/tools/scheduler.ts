@@ -1,3 +1,4 @@
+import { positiveInteger } from "../core/utils.js"
 import type { ToolCall } from "../types.js"
 
 export type ToolExecutionMode = "parallel" | "exclusive"
@@ -6,7 +7,7 @@ export type ToolCompletion<Result> =
   | { index: number; call: ToolCall; result: Result; error?: never }
   | { index: number; call: ToolCall; result?: never; error: unknown }
 
-export const TOOL_ABORTED_BEFORE_DISPATCH = "ABORTED_BEFORE_DISPATCH"
+const TOOL_ABORTED_BEFORE_DISPATCH = "ABORTED_BEFORE_DISPATCH"
 
 type SchedulerOptions<Result> = {
   maxParallel: number
@@ -22,9 +23,7 @@ export async function scheduleToolCalls<Result>(
   calls: readonly ToolCall[],
   options: SchedulerOptions<Result>,
 ): Promise<void> {
-  if (!Number.isSafeInteger(options.maxParallel) || options.maxParallel < 1) {
-    throw new Error("maxParallel must be a positive integer")
-  }
+  positiveInteger(options.maxParallel, "maxParallel")
 
   let nextIndex = 0
   while (nextIndex < calls.length && !options.signal?.aborted) {
@@ -56,12 +55,19 @@ export async function scheduleToolCalls<Result>(
       }
     }
 
-    await fillPool()
-    while (inFlight.size > 0) {
-      const completion = await Promise.race(inFlight.values())
-      inFlight.delete(completion.index)
-      await options.onCompletion(completion)
+    try {
       await fillPool()
+      while (inFlight.size > 0) {
+        const completion = await Promise.race(inFlight.values())
+        inFlight.delete(completion.index)
+        await options.onCompletion(completion)
+        await fillPool()
+      }
+    } catch (error) {
+      if (inFlight.size > 0) {
+        await Promise.allSettled(inFlight.values())
+      }
+      throw error
     }
   }
 

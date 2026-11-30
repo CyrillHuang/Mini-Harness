@@ -25,11 +25,12 @@ export class SessionStore {
         "utf8",
       )
     })
-    this.pending = write
+    // 吸收单次写入错误，避免队列永久停留在 rejected 状态。
+    this.pending = write.then(() => undefined, () => undefined)
     return write
   }
 
-  /** 读取并解析 JSONL 中的全部事件。 */
+  /** 读取并解析 JSONL 中的全部事件；容忍崩溃残留的最后一条不完整行。 */
   async load(): Promise<LogEntry[]> {
     await this.pending
 
@@ -43,12 +44,28 @@ export class SessionStore {
       throw error
     }
 
+    const rawLines = source.split(/\r?\n/)
+    let lastNonEmptyIndex = -1
+    for (let i = rawLines.length - 1; i >= 0; i -= 1) {
+      if ((rawLines[i] ?? "").trim().length > 0) {
+        lastNonEmptyIndex = i
+        break
+      }
+    }
+
     const entries: LogEntry[] = []
-    for (const [index, line] of source.split(/\r?\n/).entries()) {
+    for (let index = 0; index < rawLines.length; index += 1) {
+      const line = rawLines[index] ?? ""
       if (line.trim().length === 0) continue
       try {
         entries.push(JSON.parse(line) as LogEntry)
       } catch (error) {
+        if (index === lastNonEmptyIndex && entries.length > 0) {
+          console.warn(
+            `Ignoring truncated trailing JSONL line at ${this.filePath}:${index + 1}`,
+          )
+          break
+        }
         throw new Error(
           `Invalid Session JSON at ${this.filePath}:${index + 1}: ${String(error)}`,
         )
@@ -58,7 +75,15 @@ export class SessionStore {
   }
 
   private ensureDirectory(): Promise<void> {
-    return this.directoryReady ??= mkdir(dirname(this.filePath), { recursive: true }).then(() => undefined)
+    if (!this.directoryReady) {
+      this.directoryReady = mkdir(dirname(this.filePath), { recursive: true })
+        .then(() => undefined)
+        .catch((error) => {
+          this.directoryReady = undefined
+          throw error
+        })
+    }
+    return this.directoryReady
   }
 
   close(): Promise<void> {

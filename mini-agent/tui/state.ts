@@ -1,7 +1,7 @@
-import type { TurnEndReason } from "../session/session.js"
-import type { LogEntry } from "../session/session.js"
-import type { LlmDelta, Message } from "../types.js"
+import type { LogEntry, TurnEndReason } from "../session/session.js"
 import type { ApprovalOutcome, ApprovalRequest } from "../tools/permission.js"
+import type { LlmDelta, Message } from "../types.js"
+import { moveCursorLeft, moveCursorRight } from "./terminal.js"
 
 /** 保存当前一次交互的显示数据，不持有终端或 Agent。 */
 export class TuiState {
@@ -15,15 +15,13 @@ export class TuiState {
   reason?: TurnEndReason
   notice?: string
   approval?: ApprovalRequest
+  approvalQueueSize = 0
   approvalInput = ""
   focusedToolId?: string
-  readonly approvalDecisions = new Map<string, {
-    request: ApprovalRequest
-    outcome: ApprovalOutcome
-  }>()
+  readonly approvalDecisions = new Map<string, ApprovalOutcome>()
   readonly expandedTools = new Set<string>()
   readonly startedToolIds = new Set<string>()
-  private completedAssistants = 0
+  private lastAssistantSeq = -1
   private userCount = 0
   // 记录提交前已有的 user 消息数量，避免重复文本被旧消息提前匹配掉。
   private pendingUserBaseline?: number
@@ -42,12 +40,13 @@ export class TuiState {
     this.reason = undefined
     this.notice = undefined
     this.approval = undefined
+    this.approvalQueueSize = 0
     this.approvalInput = ""
     this.focusedToolId = undefined
     this.approvalDecisions.clear()
     this.expandedTools.clear()
     this.startedToolIds.clear()
-    this.completedAssistants = 0
+    this.lastAssistantSeq = -1
     this.userCount = 0
     this.pendingUserBaseline = undefined
     this.pendingUserBaselineSeq = undefined
@@ -68,9 +67,9 @@ export class TuiState {
     this.running = true
     this.reason = undefined
     this.approval = undefined
+    this.approvalQueueSize = 0
     this.approvalInput = ""
     this.focusedToolId = undefined
-    this.completedAssistants = 0
     this.scrollOffset = 0
   }
 
@@ -81,29 +80,21 @@ export class TuiState {
 
   backspace(): void {
     if (this.cursor === 0) return
-    const previous = this.input.codePointAt(this.cursor - 1)
-    const start = this.cursor - (previous !== undefined && previous > 0xffff ? 2 : 1)
+    const start = moveCursorLeft(this.input, this.cursor)
     this.input = this.input.slice(0, start) + this.input.slice(this.cursor)
     this.cursor = start
   }
 
   delete(): void {
     if (this.cursor >= this.input.length) return
-    const next = this.input.codePointAt(this.cursor)
-    const end = this.cursor + (next !== undefined && next > 0xffff ? 2 : 1)
+    const end = moveCursorRight(this.input, this.cursor)
     this.input = this.input.slice(0, this.cursor) + this.input.slice(end)
   }
 
   moveCursor(offset: number): void {
-    if (offset < 0) {
-      if (this.cursor === 0) return
-      const previous = this.input.codePointAt(this.cursor - 1)
-      this.cursor -= previous !== undefined && previous > 0xffff ? 2 : 1
-      return
-    }
-    if (this.cursor >= this.input.length) return
-    const next = this.input.codePointAt(this.cursor)
-    this.cursor += next !== undefined && next > 0xffff ? 2 : 1
+    this.cursor = offset < 0
+      ? moveCursorLeft(this.input, this.cursor)
+      : moveCursorRight(this.input, this.cursor)
   }
 
   clearInput(): string {
@@ -130,10 +121,11 @@ export class TuiState {
     this.scrollOffset = 0
   }
 
-  setApproval(request: ApprovalRequest): void {
+  setApproval(request: ApprovalRequest | undefined, queueSize = request ? 1 : 0): void {
     this.approval = request
+    this.approvalQueueSize = queueSize
     this.approvalInput = ""
-    this.scrollToBottom()
+    if (request) this.scrollToBottom()
   }
 
   setNotice(notice: string | undefined): void {
@@ -142,6 +134,7 @@ export class TuiState {
 
   clearApproval(): void {
     this.approval = undefined
+    this.approvalQueueSize = 0
     this.approvalInput = ""
   }
 
@@ -153,12 +146,8 @@ export class TuiState {
     this.approvalInput = ""
   }
 
-  recordApproval(outcome: ApprovalOutcome): void {
-    if (!this.approval) return
-    this.approvalDecisions.set(this.approval.callId, {
-      request: this.approval,
-      outcome,
-    })
+  recordApproval(callId: string, outcome: ApprovalOutcome): void {
+    this.approvalDecisions.set(callId, outcome)
   }
 
   restoreApprovalDecisions(
@@ -166,21 +155,12 @@ export class TuiState {
   ): void {
     this.approvalDecisions.clear()
     for (const [callId, decision] of decisions) {
-      this.approvalDecisions.set(callId, {
-        request: {
-          callId,
-          toolName: decision.toolName,
-          reason: "",
-        },
-        outcome: decision.outcome,
-      })
+      this.approvalDecisions.set(callId, decision.outcome)
     }
   }
 
   sync(messages: readonly Message[], entries: readonly LogEntry[] = []): void {
     const users = messages.filter((message) => message.role === "user").length
-    // 压缩会把多条历史 user 合并成一条 summary，数量可能变少；
-    // 因此不能只用数量判断当前输入是否已经入账。
     const lastUserText = [...messages]
       .reverse()
       .find((message) => message.role === "user")?.text
@@ -190,9 +170,7 @@ export class TuiState {
     const loggedThisSubmission = latestUserEntry?.type === "user/message"
       && latestUserEntry.seq > (this.pendingUserBaselineSeq ?? -1)
       && latestUserEntry.data.text === this.pendingUserText
-    // 只有确认新增了一条 user 消息后，才移除乐观显示。
-    // 否则当用户连续提交相同文本时，历史消息会被误认为本次提交，
-    // 导致回车后到 assistant 出现前看不到刚输入的内容。
+
     if (
       this.pendingUserText
       && (
@@ -210,10 +188,16 @@ export class TuiState {
       this.pendingUserBaselineSeq = undefined
     }
     this.userCount = users
-    const completed = messages.filter((message) => message.role === "assistant").length
-    // 完整消息入账后，替换当前流式草稿，避免重复显示。
-    if (completed > this.completedAssistants) this.pendingText = ""
-    this.completedAssistants = completed
+
+    // 用最新 assistant/message 的 seq 判断是否入账，兼容压缩后消息数减少。
+    const latestAssistantSeq = [...entries]
+      .reverse()
+      .find((entry) => entry.type === "assistant/message")?.seq
+    if (latestAssistantSeq !== undefined && latestAssistantSeq > this.lastAssistantSeq) {
+      this.pendingText = ""
+      this.lastAssistantSeq = latestAssistantSeq
+    }
+
     this.messages = messages
     this.startedToolIds.clear()
     for (const entry of entries) {
@@ -222,9 +206,6 @@ export class TuiState {
     const toolCalls = messages.flatMap((message) =>
       message.role === "assistant" ? message.toolCalls ?? [] : [],
     )
-    // 事件可能来自异步的 tool/result，或者被子 Agent 的事件插入；
-    // 没有有效焦点时始终回退到当前消息里的最后一个工具调用，
-    // 保证 Ctrl+E 在空闲时也能展开 delegate 等最后一次调用。
     if (!this.focusedToolId || !toolCalls.some((call) => call.id === this.focusedToolId)) {
       this.focusedToolId = toolCalls.at(-1)?.id
     }

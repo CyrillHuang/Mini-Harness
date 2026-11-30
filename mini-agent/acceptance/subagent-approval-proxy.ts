@@ -7,16 +7,17 @@ import {
   type InstalledAgentRuntime,
 } from "../agent/runtime.js"
 import { llmPlugin, type LlmAdapter } from "../llm/service.js"
-import { workspacePlugin } from "../core/workspace.js"
+import { WorkspaceRegistry } from "../core/workspace.js"
 import { SubagentService } from "../subagents/service.js"
 import type { AssistantReply } from "../types.js"
 
 const stateDir = await mkdtemp(join(tmpdir(), "mini-agent-approval-"))
+const workspaceDir = await mkdtemp(join(tmpdir(), "mini-agent-approval-ws-"))
 process.env.MINI_AGENT_HOME = stateDir
 const context = new Context()
 let runtime: InstalledAgentRuntime | undefined
 try {
-  await context.plugin(workspacePlugin)
+  await context.plugin(WorkspaceRegistry)
   await context.plugin(llmPlugin)
   await context.plugin(SubagentService)
   const replies: AssistantReply[] = [
@@ -52,7 +53,7 @@ try {
 
   runtime = await installAgentRuntime(context, { provider: "subagent-approval-test" })
   const child = runtime.context
-  const session = child.sessions.create({ cwd: process.cwd(), name: "approval-parent" })
+  const session = child.sessions.create({ cwd: workspaceDir, name: "approval-parent" })
   child.sessions.select(session.sessionId)
 
   const approvals: string[] = []
@@ -65,7 +66,7 @@ try {
     id: "delegate-call",
     name: "delegate",
     arguments: JSON.stringify({ prompt: "Run the approved command and report the result." }),
-  }, { cwd: process.cwd() })
+  }, { cwd: workspaceDir })
   removeApproval()
 
   const payload = JSON.parse(result.text) as {
@@ -88,7 +89,7 @@ try {
     id: "delegate-call-rejected",
     name: "delegate",
     arguments: JSON.stringify({ prompt: "Run the command, but approval will reject it." }),
-  }, { cwd: process.cwd() })
+  }, { cwd: workspaceDir })
   removeReject()
   const rejectedPayload = JSON.parse(rejected.text) as {
     success: boolean
@@ -113,6 +114,6 @@ try {
 } finally {
   await runtime?.dispose()
   await context.fiber.dispose()
-  await rm(join(process.cwd(), "approval-proxy-output.txt"), { force: true })
+  await rm(workspaceDir, { recursive: true, force: true })
   await rm(stateDir, { recursive: true, force: true })
 }

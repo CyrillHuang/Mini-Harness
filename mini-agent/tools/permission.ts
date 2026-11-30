@@ -12,6 +12,8 @@ export type ApprovalRequest = {
   toolName: string
   callId: string
   reason: string
+  /** 若由子 Agent 发起审批，标注来源子 Agent 名称。 */
+  subagentName?: string
 }
 
 /** 审批流程的结果，执行层会据此决定是否放行。 */
@@ -21,12 +23,8 @@ export type ApprovalOutcome =
   | "cancelled"
   | "unavailable"
 
-/** 代表 TUI、测试或其他外部审批入口。 */
-export type ApprovalAnswerer = (
-  request: ApprovalRequest,
-) => Promise<unknown>
-
-/** 只能返回拒绝理由或弃权，不能主动放行。 */
+/** 确定性安全守卫：只能返回拒绝理由或弃权，不能主动放行。 */
 export type ToolGuard = (
   execution: ToolExecution,
-) => string | undefined
+  args: Record<string, unknown>,
+) => string | undefined | Promise<string | undefined>

@@ -1,11 +1,11 @@
-import { existsSync, readFileSync, mkdirSync, writeFileSync, renameSync, unlinkSync } from "node:fs"
+import { existsSync, unlinkSync } from "node:fs"
 import { join } from "node:path"
-import { agentStateDir } from "./storage-path.js"
 import { randomUUID } from "node:crypto"
 import { Service, type Context } from "@deepseek-ai/cordis"
+import { readJsonSafeSync, writeJsonAtomicSync } from "../core/fs-atomic.js"
 import { Session } from "./session.js"
 import { SessionStore } from "./store.js"
-import { sessionPath } from "./storage-path.js"
+import { agentStateDir, sessionPath } from "./storage-path.js"
 import { SessionCatalog, type SessionSummary } from "./catalog.js"
 import type { SessionLineage } from "../subagents/types.js"
 
@@ -30,26 +30,33 @@ export type SessionListOptions = {
 type ManagedSession = {
   session: Session
   store: SessionStore
+  createdAt: number
 }
 
 /** 管理当前进程中的 Session 和对应存储。 */
 export class SessionPlugin extends Service {
   readonly catalog = new SessionCatalog()
   private readonly records = new Map<string, ManagedSession>()
-  private archiveFile = join(agentStateDir(), "archived-sessions.json")
+  private readonly opening = new Map<string, Promise<Session>>()
+  private readonly archiveFile: string
   private archived: Record<string, number> = {}
-  private deleting = new Set<string>()
-  private deletionFile = join(agentStateDir(), "pending-session-deletion.json")
+  private readonly deleting = new Set<string>()
+  private deletionRunning = false
+  private readonly deletionFile: string
   private currentSession?: Session
   private closed = false
   private closePromise?: Promise<void>
 
   constructor(ctx: Context) {
     super(ctx, "sessions")
-    if (existsSync(this.archiveFile)) this.archived = JSON.parse(readFileSync(this.archiveFile, "utf8"))
-    if (existsSync(this.deletionFile)) {
-      const ids: string[] = JSON.parse(readFileSync(this.deletionFile, "utf8"))
-      this.finishDeletion(ids)
+    const stateDir = agentStateDir()
+    this.archiveFile = join(stateDir, "archived-sessions.json")
+    this.deletionFile = join(stateDir, "pending-session-deletion.json")
+
+    this.archived = loadArchivedMap(this.archiveFile)
+    const pendingDeletions = loadPendingDeletionIds(this.deletionFile)
+    if (pendingDeletions) {
+      this.finishDeletion(pendingDeletions)
     }
 
     ctx.effect(
@@ -80,18 +87,19 @@ export class SessionPlugin extends Service {
     this.assertOpen()
 
     const id = options.id ?? `session-${randomUUID()}`
-    if (this.records.has(id)) {
+    const targetPath = sessionPath(id)
+    if (this.records.has(id) || existsSync(targetPath)) {
       throw new Error(`Session already exists: ${id}`)
     }
 
-    const store = new SessionStore(sessionPath(id))
+    const store = new SessionStore(targetPath)
     const session = new Session(store, {
       sessionId: id,
       sessionName: options.name?.trim() || "Untitled session",
       lineage: options.lineage,
     })
     session.bindCwd(options.cwd)
-    this.records.set(id, { session, store })
+    this.records.set(id, { session, store, createdAt: Date.now() })
     return session
   }
 
@@ -106,7 +114,7 @@ export class SessionPlugin extends Service {
     return managed.session
   }
 
-  /** 打开一个已经持久化的 Session。 */
+  /** 打开一个已经持久化的 Session（并发去重，已归档会话保持只读）。 */
   async open(sessionId: string): Promise<Session> {
     this.assertOpen()
 
@@ -114,14 +122,38 @@ export class SessionPlugin extends Service {
     const existing = this.records.get(sessionId)
     if (existing) return existing.session
 
+    const inFlight = this.opening.get(sessionId)
+    if (inFlight) return inFlight
+
+    const promise = this.openFromDisk(sessionId).finally(() => {
+      this.opening.delete(sessionId)
+    })
+    this.opening.set(sessionId, promise)
+    return promise
+  }
+
+  private async openFromDisk(sessionId: string): Promise<Session> {
     const summary = await this.catalog.get(sessionId)
     if (!summary) throw new Error(`Unknown session: ${sessionId}`)
 
     const store = new SessionStore(summary.filePath)
-    const session = Session.restore(store, await store.load())
-    await session.recoverInterruptedTurn()
-    this.records.set(sessionId, { session, store })
-    return session
+    try {
+      const session = Session.restore(store, await store.load())
+      // 已归档会话保持只读，不因浏览触发恢复写盘。
+      if (!this.isArchived(sessionId)) {
+        await session.recoverInterruptedTurn()
+      }
+      this.assertOpen()
+      this.records.set(sessionId, {
+        session,
+        store,
+        createdAt: summary.createdAt,
+      })
+      return session
+    } catch (error) {
+      await store.close().catch(() => undefined)
+      throw error
+    }
   }
 
   /** 打开并选择一个已经持久化的 Session。 */
@@ -165,20 +197,28 @@ export class SessionPlugin extends Service {
     if (!summary) throw new Error(`Unknown child Session: ${childSessionId}`)
 
     const store = new SessionStore(summary.filePath)
-    const session = Session.restore(store, await store.load())
-    if (session.parentSession !== parentSessionId) {
-      await store.close()
-      throw new Error(`Subagent lineage mismatch: ${childSessionId}`)
+    try {
+      const session = Session.restore(store, await store.load())
+      if (session.parentSession !== parentSessionId) {
+        throw new Error(`Subagent lineage mismatch: ${childSessionId}`)
+      }
+      this.records.set(childSessionId, {
+        session,
+        store,
+        createdAt: summary.createdAt,
+      })
+      return session
+    } catch (error) {
+      await store.close().catch(() => undefined)
+      throw error
     }
-    this.records.set(childSessionId, { session, store })
-    return session
   }
 
   /** 修改 Session 名称并追加持久化事件。 */
   async rename(sessionId: string, name: string): Promise<void> {
     this.assertOpen()
-    const session = await this.open(sessionId)
     if (this.isArchived(sessionId)) throw new Error("Archived session is read-only")
+    const session = await this.open(sessionId)
     await session.rename(name)
   }
 
@@ -206,6 +246,9 @@ export class SessionPlugin extends Service {
   async list(cwd?: string, options: SessionListOptions = {}): Promise<SessionSummary[]> {
     this.assertOpen()
 
+    const disk = await this.catalog.list(cwd)
+    const diskById = new Map(disk.map((summary) => [summary.id, summary]))
+
     for (const { session, store } of this.records.values()) {
       if (this.deleting.has(session.sessionId)) continue
       const entries = session.entries()
@@ -217,6 +260,8 @@ export class SessionPlugin extends Service {
         !last ||
         session.parentSession !== undefined
       ) continue
+      const diskSummary = diskById.get(session.sessionId)
+      const updatedAt = Math.max(last.time, diskSummary?.updatedAt ?? 0)
       await this.catalog.register({
         id: session.sessionId,
         name: session.sessionName,
@@ -224,29 +269,43 @@ export class SessionPlugin extends Service {
         ...session.lineage(),
         filePath: store.filePath,
         createdAt: first.time,
-        updatedAt: last.time,
+        updatedAt,
       })
     }
 
-    const disk = await this.catalog.list(cwd)
+    const refreshedDisk = await this.catalog.list(cwd)
     const memory = [...this.records.values()]
-      .map(({ session, store }) => ({
+      .map(({ session, store, createdAt }) => ({
         id: session.sessionId,
         name: session.sessionName,
         cwd: session.cwd ?? "",
         ...session.lineage(),
         filePath: store.filePath,
-        createdAt: session.entries()[0]?.time ?? 0,
-        updatedAt: session.entries().at(-1)?.time ?? 0,
+        createdAt: session.entries()[0]?.time ?? createdAt,
+        updatedAt: session.entries().at(-1)?.time ?? createdAt,
       }))
       .filter((summary) => cwd === undefined || summary.cwd === cwd)
 
-    const merged = new Map(disk.map((summary) => [summary.id, summary]))
-    for (const summary of memory) merged.set(summary.id, summary)
+    const merged = new Map(refreshedDisk.map((summary) => [summary.id, summary]))
+    for (const summary of memory) {
+      const existing = merged.get(summary.id)
+      merged.set(
+        summary.id,
+        existing
+          ? { ...summary, updatedAt: Math.max(summary.updatedAt, existing.updatedAt) }
+          : summary,
+      )
+    }
+
     return [...merged.values()]
-      .filter(summary => !this.deleting.has(summary.id))
-      .filter(summary => this.isArchived(summary.id) === !!options.archived)
-      .map(summary => ({ ...summary, archivedAt: this.archived[summary.id] }))
+      .filter((summary) => !this.deleting.has(summary.id))
+      .filter((summary) => this.isArchived(summary.id) === !!options.archived)
+      .map((summary) => ({
+        ...summary,
+        ...(this.archived[summary.id] !== undefined
+          ? { archivedAt: this.archived[summary.id] }
+          : {}),
+      }))
       .filter((summary) => options.includeSubagents || summary.parentSession === undefined)
       .sort((left, right) =>
         right.updatedAt - left.updatedAt || left.id.localeCompare(right.id),
@@ -254,54 +313,77 @@ export class SessionPlugin extends Service {
   }
 
   private finishDeletion(ids: string[]): void {
-    const paths = ids.map(id => sessionPath(id)) // Validate all IDs before touching files.
+    const paths = ids.map((id) => sessionPath(id)) // Validate all IDs before touching files.
     for (const path of paths) {
-      try { unlinkSync(path) } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error }
+      try {
+        unlinkSync(path)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+      }
     }
     const next = { ...this.archived }
-    for (const id of ids) { delete next[id]; this.records.delete(id) }
-    writeFileSync(this.archiveFile + ".tmp", JSON.stringify(next))
-    renameSync(this.archiveFile + ".tmp", this.archiveFile)
+    for (const id of ids) {
+      delete next[id]
+      this.records.delete(id)
+    }
+    writeJsonAtomicSync(this.archiveFile, next)
     this.archived = next
-    unlinkSync(this.deletionFile)
+    try {
+      unlinkSync(this.deletionFile)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+    }
   }
 
   async deleteArchived(id: string): Promise<void> {
     this.assertOpen()
     if (!this.isArchived(id)) throw new Error("Only archived sessions can be deleted")
-    if (this.deleting.size) throw new Error("A deletion is already in progress; restart to retry interrupted cleanup")
-    const ids = new Set<string>([id])
-    for (const parent of ids) {
-      for (const child of await this.catalog.listChildren(parent)) ids.add(child.id)
-      for (const { session } of this.records.values()) if (session.parentSession === parent) ids.add(session.sessionId)
+    if (this.deletionRunning || this.deleting.size > 0) {
+      throw new Error("A deletion is already in progress; restart to retry interrupted cleanup")
     }
-    for (const key of ids) sessionPath(key)
-    this.deleting = ids
+    this.deletionRunning = true
     try {
+      const ids = new Set<string>([id])
+      for (const parent of ids) {
+        for (const child of await this.catalog.listChildren(parent)) ids.add(child.id)
+        for (const { session } of this.records.values()) {
+          if (session.parentSession === parent) ids.add(session.sessionId)
+        }
+      }
+      for (const key of ids) sessionPath(key)
+      for (const key of ids) this.deleting.add(key)
+
       for (const key of ids) await this.records.get(key)?.store.close()
-      mkdirSync(agentStateDir(), { recursive: true })
-      writeFileSync(this.deletionFile + ".tmp", JSON.stringify([...ids]))
-      renameSync(this.deletionFile + ".tmp", this.deletionFile)
+      writeJsonAtomicSync(this.deletionFile, [...ids])
       this.finishDeletion([...ids])
-      if (this.currentSession && ids.has(this.currentSession.sessionId)) this.currentSession = undefined
+      if (this.currentSession && ids.has(this.currentSession.sessionId)) {
+        this.currentSession = undefined
+      }
       await this.catalog.list() // Reconcile removed files with the persisted index.
-    } finally { if (!existsSync(this.deletionFile)) this.deleting.clear() }
+    } finally {
+      this.deletionRunning = false
+      if (!existsSync(this.deletionFile)) this.deleting.clear()
+    }
   }
 
-  isArchived(id: string): boolean { return Object.hasOwn(this.archived, id) }
+  isArchived(id: string): boolean {
+    return Object.hasOwn(this.archived, id)
+  }
 
   setArchived(id: string, archived: boolean): void {
     this.assertOpen()
     if (this.deleting.has(id)) throw new Error("Session is being deleted")
-    if (!this.records.has(id)) throw new Error("Unknown session")
+    if (!this.records.has(id) && !existsSync(sessionPath(id))) {
+      throw new Error("Unknown session")
+    }
     const next = { ...this.archived }
     if (archived) next[id] = Date.now()
     else delete next[id]
-    mkdirSync(agentStateDir(), { recursive: true })
-    writeFileSync(this.archiveFile + ".tmp", JSON.stringify(next))
-    renameSync(this.archiveFile + ".tmp", this.archiveFile)
+    writeJsonAtomicSync(this.archiveFile, next)
     this.archived = next
-    if (archived && this.currentSession?.sessionId === id) this.currentSession = undefined
+    if (archived && this.currentSession?.sessionId === id) {
+      this.currentSession = undefined
+    }
   }
 
   /** 关闭所有 SessionStore，并阻止新的 Session 创建。 */
@@ -320,4 +402,22 @@ export class SessionPlugin extends Service {
   private assertOpen(): void {
     if (this.closed) throw new Error("Session service is closed")
   }
+}
+
+function loadArchivedMap(filePath: string): Record<string, number> {
+  const raw = readJsonSafeSync(filePath)
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {}
+  const result: Record<string, number> = {}
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      result[key] = value
+    }
+  }
+  return result
+}
+
+function loadPendingDeletionIds(filePath: string): string[] | undefined {
+  const raw = readJsonSafeSync(filePath)
+  if (!Array.isArray(raw)) return undefined
+  return raw.filter((item): item is string => typeof item === "string" && item.length > 0)
 }

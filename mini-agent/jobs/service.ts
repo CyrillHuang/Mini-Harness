@@ -1,4 +1,5 @@
 import { Service, type Context } from "@deepseek-ai/cordis"
+import { errorMessage, positiveInteger } from "../core/utils.js"
 import type {
   JobDoneListener,
   JobOwner,
@@ -7,6 +8,11 @@ import type {
   JobStart,
   JobStatus,
 } from "./types.js"
+
+const MAX_WAIT_TIMEOUT_MS = 600_000
+const MAX_JOB_OUTPUT_CHARS = 256_000
+const MAX_RETAINED_FINISHED_JOBS = 100
+const CLOSE_GRACE_MS = 5_000
 
 declare module "@deepseek-ai/cordis" {
   interface Context {
@@ -23,7 +29,7 @@ type TrackedJob = JobSnapshot & {
   owner?: JobOwner
   abort: AbortController
   output: string
-  readOffset: number
+  truncatedChars: number
   done: Promise<JobStatus>
 }
 
@@ -58,9 +64,10 @@ export class JobService extends Service {
     if (!spec.label.trim()) throw new Error("job label must not be empty")
 
     const ownerSession = spec.owner?.sessionId ?? spec.ownerSession
-    if (ownerSession && this.activeCount(ownerSession) >= this.options.maxActivePerOwner) {
+    const scopeKey = ownerSession ?? "__global__"
+    if (this.activeCount(scopeKey) >= this.options.maxActivePerOwner) {
       throw new Error(
-        `Background job limit reached for session ${ownerSession} `
+        `Background job limit reached for ${ownerSession ? `session ${ownerSession}` : "runtime"} `
           + `(${this.options.maxActivePerOwner})`,
       )
     }
@@ -78,7 +85,7 @@ export class JobService extends Service {
       startedAt: Date.now(),
       abort,
       output: "",
-      readOffset: 0,
+      truncatedChars: 0,
       done: Promise.resolve("running"),
     }
 
@@ -92,7 +99,8 @@ export class JobService extends Service {
         signal: abort.signal,
         write: (chunk) => {
           // kill 之后生产者可能仍有迟到输出，这些输出不再属于该任务。
-          if (job.status === "running") job.output += String(chunk)
+          if (job.status !== "running") return
+          this.appendOutput(job, String(chunk))
         },
       })
     } catch (error) {
@@ -106,17 +114,27 @@ export class JobService extends Service {
           if (job.status === "stopping" || abort.signal.aborted) {
             return this.settle(job, "killed")
           }
-          const detail = error instanceof Error ? error.message : String(error)
-          if (detail) job.output += `${job.output.endsWith("\n") || !job.output ? "" : "\n"}Error: ${detail}\n`
+          const detail = errorMessage(error)
+          if (detail) {
+            this.appendOutput(
+              job,
+              `${job.output.endsWith("\n") || !job.output ? "" : "\n"}Error: ${detail}\n`,
+            )
+          }
           return this.settle(job, "failed", detail)
         },
       )
     return this.snapshot(job)
   }
 
+  /**
+   * 列出后台任务：
+   * - 不传 ownerSession：返回整个运行时所有任务（供 GUI/TUI 空闲守卫与状态栏使用）。
+   * - 传入 ownerSession：仅返回该会话可见的任务（本会话或无主任务）。
+   */
   list(ownerSession?: string): JobSnapshot[] {
     return [...this.jobs.values()]
-      .filter((job) => this.canAccess(job, ownerSession))
+      .filter((job) => ownerSession === undefined || this.canAccess(job, ownerSession))
       .map((job) => this.snapshot(job))
   }
 
@@ -124,11 +142,15 @@ export class JobService extends Service {
     return this.snapshot(this.expectOwned(id, ownerSession))
   }
 
-  /** 读取从上一次 read 之后新增的输出。 */
+  /** 读取并消费尚未读过的新增输出，避免内存无限增长。 */
   read(id: string, ownerSession?: string): JobRead {
     const job = this.expectOwned(id, ownerSession)
-    const text = job.output.slice(job.readOffset)
-    job.readOffset = job.output.length
+    const prefix = job.truncatedChars > 0
+      ? `[... ${job.truncatedChars} older characters dropped ...]\n`
+      : ""
+    const text = prefix + job.output
+    job.output = ""
+    job.truncatedChars = 0
     return { text, job: this.snapshot(job) }
   }
 
@@ -152,11 +174,12 @@ export class JobService extends Service {
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
       throw new Error("timeout_ms must be a positive number")
     }
+    const clampedTimeout = Math.min(Math.floor(timeoutMs), MAX_WAIT_TIMEOUT_MS)
     const job = this.expectOwned(id, ownerSession)
     if (isTerminal(job.status)) return this.snapshot(job)
 
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(finish, timeoutMs)
+      const timer = setTimeout(finish, clampedTimeout)
       const onAbort = () => {
         cleanup()
         reject(signal?.reason ?? new Error("job wait aborted"))
@@ -192,13 +215,28 @@ export class JobService extends Service {
     for (const job of this.jobs.values()) {
       if (!isTerminal(job.status)) this.kill(job.id, job.ownerSession)
     }
-    this.closePromise = Promise.all(
-      [...this.jobs.values()].map((job) => job.done),
-    ).then(() => {
+    const allDone = Promise.all([...this.jobs.values()].map((job) => job.done))
+    const graceTimeout = new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, CLOSE_GRACE_MS)
+      timer.unref?.()
+    })
+    this.closePromise = Promise.race([allDone, graceTimeout]).then(() => {
       this.listeners.clear()
       this.jobs.clear()
     })
     return this.closePromise
+  }
+
+  private appendOutput(job: TrackedJob, chunk: string): void {
+    if (!chunk) return
+    const combined = job.output + chunk
+    if (combined.length > MAX_JOB_OUTPUT_CHARS) {
+      const excess = combined.length - MAX_JOB_OUTPUT_CHARS
+      job.truncatedChars += excess
+      job.output = combined.slice(excess)
+    } else {
+      job.output = combined
+    }
   }
 
   private settle(job: TrackedJob, status: JobStatus, detail?: string): JobStatus {
@@ -207,6 +245,7 @@ export class JobService extends Service {
     job.finishedAt = Date.now()
     if (detail) job.detail = detail
     const snapshot = this.snapshot(job)
+    this.pruneFinishedJobs()
     if (this.listenersClosed) return status
     for (const listener of this.listeners) {
       try {
@@ -221,23 +260,35 @@ export class JobService extends Service {
     return status
   }
 
+  private pruneFinishedJobs(): void {
+    const finished = [...this.jobs.values()].filter((job) => isTerminal(job.status))
+    if (finished.length <= MAX_RETAINED_FINISHED_JOBS) return
+    finished.sort((a, b) => (a.finishedAt ?? 0) - (b.finishedAt ?? 0))
+    const toRemove = finished.length - MAX_RETAINED_FINISHED_JOBS
+    for (let i = 0; i < toRemove; i += 1) {
+      const oldest = finished[i]
+      if (oldest) this.jobs.delete(oldest.id)
+    }
+  }
+
   private expectOwned(id: string, ownerSession?: string): TrackedJob {
     const job = this.jobs.get(id)
     if (!job) throw new Error(`Unknown background job: ${id}`)
-    if (!this.canAccess(job, ownerSession)) {
+    if (ownerSession !== undefined && !this.canAccess(job, ownerSession)) {
       throw new Error(`Background job ${id} belongs to another session`)
     }
     return job
   }
 
-  private canAccess(job: TrackedJob, ownerSession?: string): boolean {
+  private canAccess(job: TrackedJob, ownerSession: string): boolean {
     return job.ownerSession === undefined || job.ownerSession === ownerSession
   }
 
-  private activeCount(ownerSession: string): number {
+  private activeCount(scopeKey: string): number {
     let count = 0
     for (const job of this.jobs.values()) {
-      if (job.ownerSession === ownerSession && !isTerminal(job.status)) count += 1
+      const jobScope = job.ownerSession ?? "__global__"
+      if (jobScope === scopeKey && !isTerminal(job.status)) count += 1
     }
     return count
   }
@@ -262,11 +313,4 @@ export class JobService extends Service {
 
 function isTerminal(status: JobStatus): boolean {
   return status === "completed" || status === "failed" || status === "killed"
-}
-
-function positiveInteger(value: number, name: string): number {
-  if (!Number.isSafeInteger(value) || value < 1) {
-    throw new Error(`${name} must be a positive integer`)
-  }
-  return value
 }

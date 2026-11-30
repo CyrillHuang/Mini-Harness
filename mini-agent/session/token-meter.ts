@@ -31,7 +31,7 @@ export type UsageAnchoredTokenMeter = TokenMeter & {
   recordUsage(sample: ProviderUsageSample): boolean
 }
 
-/** 创建不依赖具体模型 tokenizer 的保守估算器。 */
+/** 创建不依赖具体模型 tokenizer 的保守估算器（对 ASCII 与 CJK 分别加权）。 */
 export function createTokenMeter(
   charsPerToken = 4,
   blockOverhead = 4,
@@ -42,7 +42,7 @@ export function createTokenMeter(
   return {
     estimate(message) {
       return (
-        Math.ceil(codePointLength(messageContent(message)) / charsPerToken) +
+        estimateTextTokens(messageContent(message), charsPerToken) +
         blockOverhead +
         roleOverhead
       )
@@ -57,7 +57,7 @@ export function createTokenMeter(
   }
 }
 
-/** 用供应商 usage 校准估算值，并继续估算后续 surface 变化。 */
+/** 用供应商真实 inputTokens 校准估算基线，并继续跟踪后续 surface 变化。 */
 export function createUsageAnchoredTokenMeter(
   charsPerToken = 4,
   blockOverhead = 4,
@@ -100,8 +100,6 @@ export function createUsageAnchoredTokenMeter(
       }
 
       const estimatedTokens = estimateRequest(sample.messages, sample.envelope)
-      if (sample.inputTokens < estimatedTokens) return false
-
       anchor = {
         envelope: { ...sample.envelope },
         estimatedTokens,
@@ -132,9 +130,9 @@ function estimateEnvelope(
   charsPerToken: number,
 ): number {
   if (!envelope) return 0
-  return Math.ceil(
-    codePointLength(`${envelope.systemPrompt}\n${envelope.toolsSchema}`) /
-      charsPerToken,
+  return estimateTextTokens(
+    `${envelope.systemPrompt}\n${envelope.toolsSchema}`,
+    charsPerToken,
   )
 }
 
@@ -147,8 +145,24 @@ function sameEnvelope(left: RequestEnvelope, right: RequestEnvelope): boolean {
   )
 }
 
-function codePointLength(text: string): number {
-  return Array.from(text).length
+/** 零数组分配的 ASCII / 非 ASCII (CJK) 混合 token 估算。 */
+function estimateTextTokens(text: string, charsPerToken: number): number {
+  let ascii = 0
+  let nonAscii = 0
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) i += 1
+      nonAscii += 1
+    } else if (code <= 0x7f) {
+      ascii += 1
+    } else {
+      nonAscii += 1
+    }
+  }
+  // CJK 及其他多字节字符通常约 1~1.5 字符 / token；ASCII 按 charsPerToken 折算。
+  return Math.ceil(ascii / charsPerToken + nonAscii * 0.75)
 }
 
 function validateMeterOptions(

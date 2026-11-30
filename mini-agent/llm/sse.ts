@@ -1,12 +1,18 @@
+import { createLlmRequestError } from "./errors.js"
+
 /** 读取 SSE 数据帧；返回值仍是协议层的 data 字符串。 */
 export async function* parseSse(
   body: ReadableStream<Uint8Array> | null,
 ): AsyncGenerator<string> {
   if (!body) {
-    throw new Error("LLM response has no body")
+    throw createLlmRequestError({
+      message: "LLM response has no body",
+      code: "NETWORK",
+    })
   }
 
   const reader = body.getReader()
+  let streamExhausted = false
   try {
     const decoder = new TextDecoder()
     let buffer = ""
@@ -31,12 +37,15 @@ export async function* parseSse(
       }
       if (line.startsWith(":")) return
       if (line.startsWith("data:")) {
-        dataLines.push(line.slice(5).trimStart())
+        // 按 WHATWG SSE 规范仅去除紧跟在冒号后的单个可选空格。
+        const value = line.startsWith("data: ") ? line.slice(6) : line.slice(5)
+        dataLines.push(value)
       }
     }
 
     while (!done) {
       const chunk = await reader.read()
+      if (chunk.done) streamExhausted = true
       buffer += decoder.decode(chunk.value ?? new Uint8Array(), {
         stream: !chunk.done,
       })
@@ -64,9 +73,15 @@ export async function* parseSse(
     }
 
     if (!done) {
-      throw new Error("LLM SSE stream closed before [DONE]")
+      throw createLlmRequestError({
+        message: "LLM SSE stream closed before [DONE]",
+        code: "NETWORK",
+      })
     }
   } finally {
+    if (!streamExhausted) {
+      await reader.cancel().catch(() => undefined)
+    }
     reader.releaseLock()
   }
 }

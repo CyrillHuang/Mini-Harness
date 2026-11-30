@@ -5,7 +5,7 @@ import { JobService } from "../jobs/service.js"
 import { jobToolsPlugin } from "../jobs/plugin.js"
 import type { JobOwner } from "../jobs/types.js"
 import { llmPlugin } from "../llm/service.js"
-import { promptPlugin } from "../prompt/plugin.js"
+import { PromptService } from "../prompt/service.js"
 import { SessionPlugin } from "../session/service.js"
 import { approvalPlugin } from "../tools/approval.js"
 import { toolRegistryPlugin } from "../tools/registry.js"
@@ -14,7 +14,7 @@ import type { AssistantReply } from "../types.js"
 const context = new Context()
 await context.plugin(SessionPlugin)
 await context.plugin(llmPlugin)
-await context.plugin(promptPlugin)
+await context.plugin(PromptService)
 await context.plugin(approvalPlugin)
 await context.plugin(toolRegistryPlugin)
 await context.plugin(JobService, { maxActivePerOwner: 2 })

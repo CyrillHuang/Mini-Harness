@@ -1,0 +1,135 @@
+import "./isolated-home.js"
+import { appendFile, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { Context } from "@deepseek-ai/cordis"
+import { agentInstructionsPlugin } from "../agent/instructions.js"
+import { AgentPlugin } from "../agent/service.js"
+import { llmPlugin } from "../llm/service.js"
+import { PromptService } from "../prompt/service.js"
+import { Session } from "../session/session.js"
+import { SessionPlugin } from "../session/service.js"
+import { SessionStore } from "../session/store.js"
+import { createUsageAnchoredTokenMeter } from "../session/token-meter.js"
+import { approvalPlugin } from "../tools/approval.js"
+import { toolRegistryPlugin } from "../tools/registry.js"
+import type { AssistantReply } from "../types.js"
+
+const wsDir = await mkdtemp(join(tmpdir(), "mini-agent-m2-ws-"))
+try {
+  // 1. Crash recovery: truncated JSONL trailing line + orphaned tool_calls + dangling compaction/start
+  const logFile = join(wsDir, "crashed.jsonl")
+  const store = new SessionStore(logFile)
+  const session = new Session(store, { sessionId: "session-crash", sessionName: "Crash" })
+  session.bindCwd(wsDir)
+  await session.append({ type: "turn/start", data: { turn: 1 } })
+  await session.append({ type: "step/start", data: { turn: 1, step: 1 } })
+  await session.append({
+    type: "user/message",
+    data: { role: "user", text: "run tool" },
+    surfaceOp: "append",
+  })
+  await session.append({
+    type: "assistant/message",
+    data: {
+      role: "assistant",
+      text: "",
+      toolCalls: [{ id: "orphan-call-1", name: "read", arguments: "{}" }],
+    },
+    surfaceOp: "append",
+  })
+  await session.append({
+    type: "compaction/start",
+    data: { compactionId: "comp-dangling", turn: 1 },
+  })
+  await store.close()
+  await appendFile(logFile, "{\"type\":\"turn/end\",\"truncated\":", "utf8")
+
+  const store2 = new SessionStore(logFile)
+  const restored = Session.restore(store2, await store2.load())
+  const recovered = await restored.recoverInterruptedTurn()
+  if (!recovered) throw new Error("expected crash recovery to report true")
+  if (!restored.toolCallPairs().complete) {
+    throw new Error("orphaned tool call was not repaired during recovery")
+  }
+  if (restored.interruptedActivity() !== undefined) {
+    throw new Error("interrupted turn was not closed during recovery")
+  }
+  const compEnds = restored.entries().filter((e) => e.type === "compaction/end")
+  if (compEnds.length !== 1) {
+    throw new Error("dangling compaction/start was not closed during recovery")
+  }
+  await store2.close()
+
+  // 2. UsageAnchoredTokenMeter: accepts lower-than-estimate provider usage + CJK weighting
+  const meter = createUsageAnchoredTokenMeter()
+  const cjkCost = meter.estimate({ role: "user", text: "这是一段中文测试消息用于验证估算" })
+  const asciiCost = meter.estimate({ role: "user", text: "abcdefghijklmnop" })
+  if (cjkCost <= asciiCost) {
+    throw new Error(`expected CJK tokens (${cjkCost}) > ASCII tokens (${asciiCost})`)
+  }
+  const env = { provider: "p", model: "m", systemPrompt: "sys", toolsSchema: "[]" }
+  const msgs = [{ role: "user" as const, text: "hello world" }]
+  if (!meter.recordUsage({ envelope: env, messages: msgs, inputTokens: 5 })) {
+    throw new Error("expected recordUsage to accept provider inputTokens lower than heuristic")
+  }
+  const measured = meter.measureDetails(msgs, env)
+  if (measured.baselineKind !== "usage" || measured.totalTokens !== 5) {
+    throw new Error(`unexpected anchored measurement: ${JSON.stringify(measured)}`)
+  }
+
+  // 3. AGENTS.md injected via System Prompt across sessions without fake user/message
+  //    AND max-tokens strips partial toolCalls so session stays valid
+  await writeFile(join(wsDir, "AGENTS.md"), "Always answer in concise bullet points.", "utf8")
+  const ctx = new Context()
+  await ctx.plugin(SessionPlugin)
+  await ctx.plugin(PromptService)
+  await ctx.plugin(llmPlugin)
+  await ctx.plugin(approvalPlugin)
+  await ctx.plugin(toolRegistryPlugin)
+
+  const seenSystems: string[] = []
+  let callCount = 0
+  ctx.llm.registerAdapter("m2-test", {
+    model: "m2-model",
+    async call(_messages, _tools, _signal, system): Promise<AssistantReply> {
+      seenSystems.push(system ?? "")
+      callCount += 1
+      if (callCount === 1) {
+        return {
+          role: "assistant",
+          text: "truncated output",
+          toolCalls: [{ id: "partial-tc", name: "read", arguments: "{\"pa" }],
+          finishReason: "length",
+          usage: { inputTokens: 42, outputTokens: 10, totalTokens: 52 },
+        }
+      }
+      return { role: "assistant", text: "ok", finishReason: "stop" }
+    },
+  })
+  await ctx.plugin(AgentPlugin, { provider: "m2-test" })
+  await ctx.plugin(agentInstructionsPlugin)
+
+  const s1 = ctx.sessions.create({ cwd: wsDir, name: "s1" })
+  ctx.sessions.select(s1.sessionId)
+  const r1 = await ctx.agent.run({ userText: "first" })
+  if (r1.reason.kind !== "max-tokens") throw new Error(`expected max-tokens, got ${r1.reason.kind}`)
+  if (!s1.toolCallPairs().complete) throw new Error("max-tokens left orphaned toolCalls in session")
+  if (s1.messages().filter((m) => m.role === "user").length !== 1) {
+    throw new Error("AGENTS.md should not inject fake user/message into session history")
+  }
+
+  const s2 = ctx.sessions.create({ cwd: wsDir, name: "s2" })
+  ctx.sessions.select(s2.sessionId)
+  await ctx.agent.run({ userText: "second" })
+
+  if (seenSystems.length !== 2 || !seenSystems.every((s) => s.includes("concise bullet points"))) {
+    throw new Error(`AGENTS.md was not delivered to both sessions via system prompt: ${JSON.stringify(seenSystems)}`)
+  }
+
+  await ctx.sessions.close()
+  await ctx.fiber.dispose()
+  console.log("session recovery, token meter, and instructions acceptance passed")
+} finally {
+  await rm(wsDir, { recursive: true, force: true })
+}

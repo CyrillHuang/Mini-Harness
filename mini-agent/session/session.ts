@@ -6,6 +6,8 @@ import type {
   UserMessage,
 } from "../types.js"
 import { randomUUID } from "node:crypto"
+import { errorMessage, isSessionLineage } from "../core/utils.js"
+import type { ApprovalOutcome } from "../tools/permission.js"
 import type { SessionStore } from "./store.js"
 import {
   deriveMessages,
@@ -40,11 +42,7 @@ export type TurnEndReason =
   | { kind: "max-tokens" }
   | { kind: "error"; error: string }
 
-export type SessionApprovalOutcome =
-  | "allowed-once"
-  | "rejected"
-  | "cancelled"
-  | "unavailable"
+export type SessionApprovalOutcome = ApprovalOutcome
 
 export type CompactionSummary = Readonly<{
   compactionId: string
@@ -265,25 +263,60 @@ export class Session {
     return turn === undefined ? undefined : { turn, ...(step === undefined ? {} : { step }) }
   }
 
-  /** 关闭恢复时发现的未完成 turn，不重跑工具。 */
+  /** 关闭恢复时发现的未完成 turn、悬空 compaction 和悬空 tool_calls，不重跑工具。 */
   async recoverInterruptedTurn(): Promise<boolean> {
-    const activity = this.interruptedActivity()
-    if (!activity) return false
-    if (activity.step !== undefined) {
+    let recovered = false
+
+    const danglingCompaction = activeCompactionId(this.log)
+    if (danglingCompaction) {
       await this.append({
-        type: "step/end",
-        data: { turn: activity.turn, step: activity.step },
+        type: "compaction/end",
+        data: {
+          compactionId: danglingCompaction,
+          turn: null,
+          error: "previous compaction interrupted",
+        },
       })
+      recovered = true
     }
-    await this.append({
-      type: "turn/end",
-      data: {
-        turn: activity.turn,
-        reason: { kind: "aborted", reason: "previous turn interrupted" },
-      },
-    })
-    this.recoveryNotice = "Previous turn interrupted"
-    return true
+
+    const pairing = validateToolCallPairs(this.log)
+    for (const pending of pairing.pendingToolCalls) {
+      await this.append({
+        type: "tool/result",
+        data: {
+          role: "tool",
+          toolCallId: pending.toolCallId,
+          text: "Tool execution was interrupted before completing.",
+          isError: true,
+        },
+        surfaceOp: "append",
+      })
+      recovered = true
+    }
+
+    const activity = this.interruptedActivity()
+    if (activity) {
+      if (activity.step !== undefined) {
+        await this.append({
+          type: "step/end",
+          data: { turn: activity.turn, step: activity.step },
+        })
+      }
+      await this.append({
+        type: "turn/end",
+        data: {
+          turn: activity.turn,
+          reason: { kind: "aborted", reason: "previous turn interrupted" },
+        },
+      })
+      recovered = true
+    }
+
+    if (recovered) {
+      this.recoveryNotice = "Previous turn interrupted"
+    }
+    return recovered
   }
 
   /** 读取并消费一次恢复提示。 */
@@ -500,7 +533,7 @@ export class Session {
           data: {
             compactionId,
             turn,
-            error: error instanceof Error ? error.message : String(error),
+            error: errorMessage(error),
           },
         })
       } catch {
@@ -866,14 +899,6 @@ function normalizeSessionLineage(lineage?: SessionLineage): SessionLineage {
     ...(parentSession ? { parentSession } : {}),
     delegationDepth,
   }
-}
-
-function isSessionLineage(parentSession: unknown, delegationDepth: unknown): boolean {
-  if (!Number.isSafeInteger(delegationDepth) || Number(delegationDepth) < 0) return false
-  if (parentSession === undefined) return delegationDepth === 0
-  return typeof parentSession === "string" &&
-    parentSession.length > 0 &&
-    Number(delegationDepth) >= 1
 }
 
 function isStepBoundary(data: unknown): boolean {

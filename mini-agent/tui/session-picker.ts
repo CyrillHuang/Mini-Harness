@@ -1,6 +1,14 @@
 import { emitKeypressEvents } from "node:readline"
-import { stdin as input } from "node:process"
+import { stdin as input, stdout as output } from "node:process"
 import type { SessionSummary } from "../session/catalog.js"
+import {
+  displayWidth,
+  fitDisplayWidth,
+  isMouseSequence,
+  isPrintableText,
+  moveCursorLeft,
+  moveCursorRight,
+} from "./terminal.js"
 import type { TuiTheme } from "./theme.js"
 
 export type SessionChoice =
@@ -50,15 +58,18 @@ export class SessionPicker {
         if (settled) return
         settled = true
         input.off("keypress", onKeypress)
+        output.off("resize", render)
         signal.removeEventListener("abort", onAbort)
         input.setRawMode(false)
+        this.write("\x1b[?25h")
         resolve(value)
       }
       const onAbort = () => finish(undefined)
       const onKeypress = (
         text: string | undefined,
-        key: { name?: string; ctrl?: boolean; meta?: boolean },
+        key: { name?: string; ctrl?: boolean; meta?: boolean; sequence?: string },
       ) => {
+        if (isMouseSequence(text, key.sequence)) return
         if (mode === "name") {
           if (key.name === "escape" || (key.ctrl && key.name === "c")) {
             mode = "list"
@@ -87,7 +98,7 @@ export class SessionPicker {
               const end = moveCursorRight(nameBuffer, nameCursor)
               nameBuffer = nameBuffer.slice(0, nameCursor) + nameBuffer.slice(end)
             }
-          } else if (text && !key.ctrl && !key.meta && isTextInput(text)) {
+          } else if (text && !key.ctrl && !key.meta && isPrintableText(text)) {
             nameBuffer = nameBuffer.slice(0, nameCursor) + text + nameBuffer.slice(nameCursor)
             nameCursor += text.length
           }
@@ -110,8 +121,7 @@ export class SessionPicker {
             nameBuffer = item.name ?? ""
             nameCursor = nameBuffer.length
           }
-        }
-        else if (key.name === "return") {
+        } else if (key.name === "return") {
           const item = items[selected]
           if (item) {
             if (item.kind === "new") {
@@ -129,6 +139,7 @@ export class SessionPicker {
         render()
       }
       const render = () => {
+        if (settled) return
         if (mode === "name") {
           const lines = [
             "",
@@ -167,10 +178,7 @@ export class SessionPicker {
             const marker = start + index === selected ? ">" : " "
             const line = `  ${marker} ${item.label}`
             if (start + index !== selected) return line
-            const padded = fitDisplayWidth(line, this.columns())
-            return process.env.NO_COLOR === undefined
-              ? "\x1b[7m" + padded + "\x1b[0m"
-              : padded
+            return this.theme.selected(fitDisplayWidth(line, this.columns()))
           }),
           "",
           this.theme.muted("  Up/Down move  Enter select  R rename  Esc back"),
@@ -178,50 +186,9 @@ export class SessionPicker {
         this.write("\x1b[2J\x1b[H" + lines.join("\n") + "\x1b[?25l")
       }
       input.on("keypress", onKeypress)
+      output.on("resize", render)
       signal.addEventListener("abort", onAbort, { once: true })
       render()
     })
   }
-}
-
-function displayWidth(text: string): number {
-  let width = 0
-  for (const character of text) {
-    const codePoint = character.codePointAt(0) ?? 0
-    width += codePoint >= 0x1100 ? 2 : 1
-  }
-  return width
-}
-
-function fitDisplayWidth(text: string, width: number): string {
-  const target = Math.max(0, width)
-  let result = ""
-  let used = 0
-  for (const character of text) {
-    const characterWidth = displayWidth(character)
-    if (used + characterWidth > target) break
-    result += character
-    used += characterWidth
-  }
-  return result + " ".repeat(target - used)
-}
-
-function isTextInput(text: string): boolean {
-  for (const character of text) {
-    const codePoint = character.codePointAt(0) ?? 0
-    if (codePoint < 0x20 || codePoint === 0x7f) return false
-  }
-  return true
-}
-
-function moveCursorLeft(text: string, cursor: number): number {
-  if (cursor === 0) return 0
-  const codePoint = text.codePointAt(cursor - 1)
-  return cursor - (codePoint !== undefined && codePoint > 0xffff ? 2 : 1)
-}
-
-function moveCursorRight(text: string, cursor: number): number {
-  if (cursor >= text.length) return text.length
-  const codePoint = text.codePointAt(cursor)
-  return cursor + (codePoint !== undefined && codePoint > 0xffff ? 2 : 1)
 }

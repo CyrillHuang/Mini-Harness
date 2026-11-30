@@ -1,4 +1,5 @@
 import { Service, type Context } from "@deepseek-ai/cordis"
+import { errorMessage } from "../core/utils.js"
 import { emitSafelyFrom } from "../events.js"
 import type {
   ToolCall,
@@ -69,10 +70,6 @@ export class ToolRegistry extends Service {
     }
   }
 
-  get(name: string): Tool | undefined {
-    return this.tools.get(name)
-  }
-
   list(): Tool[] {
     return [...this.tools.values()]
   }
@@ -87,7 +84,7 @@ export class ToolRegistry extends Service {
     if (!classifier) return "exclusive"
 
     try {
-      const args = call.arguments ? JSON.parse(call.arguments) as unknown : {}
+      const args = parseArguments(call.arguments)
       return classifier(args) === true ? "parallel" : "exclusive"
     } catch {
       return "exclusive"
@@ -102,16 +99,25 @@ export class ToolRegistry extends Service {
     }
   }
 
-  private guardReason(execution: ToolExecution): string | undefined {
+  private async guardReason(
+    execution: ToolExecution,
+    args: Record<string, unknown>,
+  ): Promise<string | undefined> {
     for (const guard of this.guards) {
-      const reason = guard(execution)
+      const reason = await guard(execution, args)
       if (reason !== undefined) return reason
     }
 
     return undefined
   }
 
-  /** 通过统一流水线执行一次工具调用。 */
+  /**
+   * 统一工具执行流水线（严格顺序）：
+   * 1. 工具存在性 + JSON 参数解析与 Schema 校验
+   * 2. 确定性安全守卫（workspace-guard，拒绝前不弹窗）
+   * 3. 策略决策（tools/pre-execute）与人工审批
+   * 4. 工具执行（tools/execute）与后置处理（tools/post-execute）
+   */
   async execute(
     call: ToolCall,
     options: ToolExecutionOptions = {},
@@ -127,47 +133,63 @@ export class ToolRegistry extends Service {
 
     let result: ToolExecutionResult
     try {
-      const decision = await this.ctx.waterfall(
-        this,
-        "tools/pre-execute",
-        exec,
-        async (): Promise<ToolPreDecision> => ({ kind: "allow" }),
-      )
-
-      if (decision.kind === "deny") {
-        result = {
-          text: `Tool call denied: ${decision.reason}`,
-          isError: true,
-        }
+      const tool = this.tools.get(exec.name)
+      if (!tool) {
+        result = { text: `Unknown tool: ${exec.name}`, isError: true }
       } else {
-        const outcome = decision.kind === "ask"
-          ? await this.ctx.approval.request({
-              toolName: exec.name,
-              arguments: exec.arguments,
-              callId: exec.id,
-              reason: decision.reason,
-            }, options.signal)
-          : "allowed-once"
-        if (outcome !== "allowed-once") {
-          result = {
-            text: `Tool call denied: approval ${outcome}`,
-            isError: true,
-          }
+        const parsed = parseArguments(exec.arguments)
+        const schemaError = validateAgainstSchema(
+          tool.schema.function.parameters,
+          parsed,
+        )
+        if (schemaError) {
+          result = { text: `Invalid tool arguments: ${schemaError}`, isError: true }
         } else {
-          const reason = this.guardReason(exec)
-          result = reason
-            ? { text: `Tool call denied: ${reason}`, isError: true }
-            : await this.ctx.waterfall(
-                this,
-                "tools/execute",
-                exec,
-                () => this.executeBody(exec, options),
-              )
+          const deniedByGuard = await this.guardReason(exec, parsed)
+          if (deniedByGuard) {
+            result = { text: `Tool call denied: ${deniedByGuard}`, isError: true }
+          } else {
+            const decision = await this.ctx.waterfall(
+              this,
+              "tools/pre-execute",
+              exec,
+              async (): Promise<ToolPreDecision> => ({ kind: "allow" }),
+            )
+
+            if (decision.kind === "deny") {
+              result = {
+                text: `Tool call denied: ${decision.reason}`,
+                isError: true,
+              }
+            } else {
+              const outcome = decision.kind === "ask"
+                ? await this.ctx.approval.request({
+                    toolName: exec.name,
+                    arguments: exec.arguments,
+                    callId: exec.id,
+                    reason: decision.reason,
+                  }, options.signal)
+                : "allowed-once"
+              if (outcome !== "allowed-once") {
+                result = {
+                  text: `Tool call denied: approval ${outcome}`,
+                  isError: true,
+                }
+              } else {
+                result = await this.ctx.waterfall(
+                  this,
+                  "tools/execute",
+                  exec,
+                  () => this.executeBody(tool, parsed, options),
+                )
+              }
+            }
+          }
         }
       }
     } catch (error) {
       if (options.signal?.aborted) throw error
-      result = { text: String(error), isError: true }
+      result = { text: errorMessage(error), isError: true }
     }
 
     try {
@@ -180,7 +202,7 @@ export class ToolRegistry extends Service {
       )
     } catch (error) {
       if (options.signal?.aborted) throw error
-      result = { text: String(error), isError: true }
+      result = { text: errorMessage(error), isError: true }
     }
 
     options.signal?.throwIfAborted()
@@ -191,17 +213,85 @@ export class ToolRegistry extends Service {
 
   /** 执行工具本体，并把正常返回值规范化成文本结果。 */
   private async executeBody(
-    exec: ToolExecution,
+    tool: Tool,
+    args: Record<string, unknown>,
     options: ToolExecutionOptions,
   ): Promise<ToolExecutionResult> {
-    const tool = this.tools.get(exec.name)
-    if (!tool) throw new Error(`Unknown tool: ${exec.name}`)
-
-    const args = exec.arguments ? JSON.parse(exec.arguments) as unknown : {}
     options.signal?.throwIfAborted()
     const value = await tool.execute(args, options.signal, options.cwd)
     options.signal?.throwIfAborted()
     return { text: String(value), isError: false }
+  }
+}
+
+function parseArguments(raw: string): Record<string, unknown> {
+  if (!raw || raw.trim().length === 0) return {}
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (error) {
+    throw new Error(`Invalid tool arguments JSON: ${errorMessage(error)}`)
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Tool arguments must be a JSON object")
+  }
+  return parsed as Record<string, unknown>
+}
+
+function validateAgainstSchema(
+  schema: Record<string, unknown>,
+  args: Record<string, unknown>,
+): string | undefined {
+  if (schema.type !== "object") return undefined
+
+  const required = Array.isArray(schema.required) ? schema.required : []
+  for (const key of required) {
+    if (typeof key === "string" && args[key] === undefined) {
+      return `missing required field "${key}"`
+    }
+  }
+
+  const properties =
+    schema.properties && typeof schema.properties === "object"
+      ? (schema.properties as Record<string, Record<string, unknown>>)
+      : {}
+
+  if (schema.additionalProperties === false) {
+    for (const key of Object.keys(args)) {
+      if (!Object.hasOwn(properties, key)) {
+        return `unexpected field "${key}"`
+      }
+    }
+  }
+
+  for (const [key, value] of Object.entries(args)) {
+    if (value === undefined) continue
+    const prop = properties[key]
+    if (!prop || typeof prop.type !== "string") continue
+    if (!matchesJsonType(value, prop.type)) {
+      return `field "${key}" must be of type ${prop.type}`
+    }
+  }
+
+  return undefined
+}
+
+function matchesJsonType(value: unknown, expected: string): boolean {
+  switch (expected) {
+    case "string":
+      return typeof value === "string"
+    case "number":
+      return typeof value === "number" && Number.isFinite(value)
+    case "integer":
+      return typeof value === "number" && Number.isSafeInteger(value)
+    case "boolean":
+      return typeof value === "boolean"
+    case "array":
+      return Array.isArray(value)
+    case "object":
+      return typeof value === "object" && value !== null && !Array.isArray(value)
+    default:
+      return true
   }
 }
 

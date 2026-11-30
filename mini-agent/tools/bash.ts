@@ -1,10 +1,12 @@
-import { exec } from "node:child_process"
-import { promisify } from "node:util"
+import { spawn } from "node:child_process"
 import type { JobService } from "../jobs/service.js"
 import type { JobOwner } from "../jobs/types.js"
 import type { Tool } from "../types.js"
 
-const execAsync = promisify(exec)
+const DEFAULT_TIMEOUT_MS = 60_000
+const MAX_TIMEOUT_MS = 600_000
+const MAX_FOREGROUND_OUTPUT_CHARS = 64 * 1024
+const SIGKILL_GRACE_MS = 3_000
 
 export function createBashTool(
   jobs?: JobService,
@@ -23,6 +25,10 @@ export function createBashTool(
           properties: {
             command: { type: "string", description: "Command to execute" },
             description: { type: "string", description: "Short explanation of the command" },
+            timeout_ms: {
+              type: "integer",
+              description: "Maximum execution time in milliseconds (default: 60000, max: 600000)",
+            },
             ...(jobs ? {
               run_in_background: {
                 type: "boolean",
@@ -36,10 +42,20 @@ export function createBashTool(
       },
     },
     async execute(args, signal, cwd) {
-      const { command, run_in_background: background } = args as {
+      const {
+        command,
+        description,
+        timeout_ms: timeoutMs,
+        run_in_background: background,
+      } = args as {
         command: string
         description: string
+        timeout_ms?: number
         run_in_background?: boolean
+      }
+
+      if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMEOUT_MS)) {
+        throw new Error(`timeout_ms must be between 1 and ${MAX_TIMEOUT_MS}`)
       }
 
       if (background) {
@@ -49,68 +65,162 @@ export function createBashTool(
         const owner = getOwner()
         if (!owner) throw new Error("Background jobs require an active agent")
         signal?.throwIfAborted()
+        const label = description.trim() ? `${description.trim()} ($ ${command})` : command
         const job = jobs.start({
           kind: "bash",
-          label: command,
+          label,
           owner,
-          run: ({ signal: jobSignal, write }) => runBackgroundCommand(
+          run: ({ signal: jobSignal, write }) => runSpawnedCommand({
             command,
             cwd,
-            jobSignal,
-            write,
-          ),
+            signal: jobSignal,
+            timeoutMs,
+            onChunk: write,
+          }),
         })
         return JSON.stringify({ kind: "background", jobId: job.id })
       }
 
-      try {
-        const result = await execAsync(command, {
-          encoding: "utf8",
-          shell: "/bin/bash",
-          cwd,
-          signal,
-        })
-        return `${result.stdout}${result.stderr}`
-      } catch (error) {
-        const failure = error as {
-          message?: string
-          stdout?: string
-          stderr?: string
-          code?: number | string
-        }
-        const output = `${failure.stdout ?? ""}${failure.stderr ?? ""}`
-        if (output) {
-          throw new Error(
-            `Command failed${failure.code === undefined ? "" : ` (${failure.code})`}:\n${output}`,
-          )
-        }
-        throw new Error(failure.message ?? "command failed")
-      }
+      let output = ""
+      let truncated = false
+      await runSpawnedCommand({
+        command,
+        cwd,
+        signal,
+        timeoutMs: timeoutMs ?? DEFAULT_TIMEOUT_MS,
+        onChunk: (chunk) => {
+          if (output.length < MAX_FOREGROUND_OUTPUT_CHARS) {
+            const remaining = MAX_FOREGROUND_OUTPUT_CHARS - output.length
+            output += chunk.slice(0, remaining)
+            if (chunk.length > remaining) truncated = true
+          } else {
+            truncated = true
+          }
+        },
+      })
+      return truncated
+        ? `${output}\n\n[Output truncated at ${MAX_FOREGROUND_OUTPUT_CHARS} characters]`
+        : output
     },
   }
 }
 
-function runBackgroundCommand(
-  command: string,
-  cwd: string | undefined,
-  signal: AbortSignal,
-  write: (chunk: string) => void,
-): Promise<void> {
+function shellSpec(): { shell: string; args: string[] } {
+  if (process.platform === "win32") {
+    return { shell: process.env.ComSpec || "cmd.exe", args: ["/d", "/s", "/c"] }
+  }
+  return { shell: process.env.SHELL || "/bin/bash", args: ["-lc"] }
+}
+
+function killProcessGroup(pid: number | undefined, sig: NodeJS.Signals): void {
+  if (!pid) return
+  if (process.platform !== "win32") {
+    try {
+      process.kill(-pid, sig)
+      return
+    } catch {
+      // Fall back to direct pid kill if process group no longer exists.
+    }
+  }
+  try {
+    process.kill(pid, sig)
+  } catch {
+    // Process already exited.
+  }
+}
+
+function runSpawnedCommand(options: {
+  command: string
+  cwd: string | undefined
+  signal: AbortSignal | undefined
+  timeoutMs: number | undefined
+  onChunk: (chunk: string) => void
+}): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = exec(command, {
-      encoding: "utf8",
-      shell: "/bin/bash",
-      cwd,
-      signal,
-    }, (error) => {
-      if (error) {
-        // Non-zero command exits are completed command results; spawn and
-        // infrastructure failures reject the runner and become failed jobs.
-        if (typeof (error as { code?: unknown }).code === "number") resolve()
-        else reject(error)
-      } else resolve()
+    if (options.signal?.aborted) {
+      reject(options.signal.reason ?? new Error("Command aborted"))
+      return
+    }
+
+    const { shell, args } = shellSpec()
+    const child = spawn(shell, [...args, options.command], {
+      cwd: options.cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
     })
-    child.stdout?.on("data", (chunk: string | Buffer) => write(String(chunk)))
-    child.stderr?.on("data", (chunk: string | Buffer) => write(String(chunk)))
+
+    let settled = false
+    let timedOut = false
+    let killEscalation: ReturnType<typeof setTimeout> | undefined
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined
+    let tailOutput = ""
+
+    const cleanup = () => {
+      if (timeoutTimer) clearTimeout(timeoutTimer)
+      if (killEscalation) clearTimeout(killEscalation)
+      options.signal?.removeEventListener("abort", onAbort)
+    }
+
+    const terminate = () => {
+      killProcessGroup(child.pid, "SIGTERM")
+      killEscalation ??= setTimeout(() => {
+        killProcessGroup(child.pid, "SIGKILL")
+      }, SIGKILL_GRACE_MS)
+      killEscalation.unref?.()
+    }
+
+    const onAbort = () => {
+      terminate()
+    }
+
+    if (options.signal) {
+      options.signal.addEventListener("abort", onAbort, { once: true })
+    }
+
+    if (options.timeoutMs !== undefined) {
+      timeoutTimer = setTimeout(() => {
+        timedOut = true
+        terminate()
+      }, options.timeoutMs)
+      timeoutTimer.unref?.()
+    }
+
+    const handleData = (chunk: Buffer | string) => {
+      const text = String(chunk)
+      options.onChunk(text)
+      tailOutput = (tailOutput + text).slice(-4096)
+    }
+    child.stdout?.on("data", handleData)
+    child.stderr?.on("data", handleData)
+
+    child.once("error", (error) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(error)
+    })
+
+    child.once("close", (code, exitSignal) => {
+      if (settled) return
+      settled = true
+      cleanup()
+
+      if (options.signal?.aborted) {
+        reject(options.signal.reason ?? new Error("Command aborted"))
+        return
+      }
+      if (timedOut) {
+        const suffix = tailOutput.trim() ? `\n${tailOutput.trim()}` : ""
+        reject(new Error(`Command timed out after ${options.timeoutMs}ms${suffix}`))
+        return
+      }
+      if (code === 0) {
+        resolve()
+        return
+      }
+      const detail = code !== null ? `exit code ${code}` : `signal ${exitSignal ?? "unknown"}`
+      const suffix = tailOutput.trim() ? `:\n${tailOutput.trim()}` : ""
+      reject(new Error(`Command failed (${detail})${suffix}`))
+    })
   })
 }

@@ -1,10 +1,14 @@
-import type { AssistantReply, Message, ToolSchema } from "../types.js"
+import type { Context } from "@deepseek-ai/cordis"
+import { errorMessage, readPositiveIntEnv } from "../core/utils.js"
+import type { AssistantReply, LlmDelta, LlmUsage, Message, ToolSchema } from "../types.js"
 import {
   createLlmRequestError,
   isContextWindowExceededError,
   normalizeLlmError,
   type LlmErrorCode,
+  type LlmRequestError,
 } from "./errors.js"
+import type { LlmAdapter } from "./service.js"
 import { parseSse } from "./sse.js"
 
 /** 保留供应商的协议字段，工具参数仍可能是不完整的片段。 */
@@ -14,6 +18,7 @@ export type OpenAIChunk = {
     delta: {
       role?: string
       content?: string | null
+      reasoning_content?: string | null
       tool_calls?: Array<{
         index: number
         id?: string
@@ -28,12 +33,21 @@ export type OpenAIChunk = {
   [key: string]: unknown
 }
 
+export type OpenAIConnection = {
+  baseUrl: string
+  apiKey: string
+  timeoutMs?: number
+}
+
 export function parseOpenAIChunk(data: string): OpenAIChunk {
   let chunk: unknown
   try {
     chunk = JSON.parse(data)
   } catch (cause) {
-    throw new Error("Invalid JSON in OpenAI stream chunk", { cause })
+    throw createLlmRequestError({
+      message: "Invalid JSON in OpenAI stream chunk",
+      code: "PROVIDER",
+    }, { cause })
   }
 
   if (typeof chunk !== "object" || chunk === null || Array.isArray(chunk)) {
@@ -45,21 +59,28 @@ export function parseOpenAIChunk(data: string): OpenAIChunk {
   if ("error" in chunk && chunk.error != null) {
     throw providerError(chunk.error, "OpenAI stream error")
   }
-  if (!("choices" in chunk) || !Array.isArray(chunk.choices)) {
+  const hasChoices = "choices" in chunk && Array.isArray(chunk.choices)
+  const hasUsage = "usage" in chunk && chunk.usage != null && typeof chunk.usage === "object"
+  if (!hasChoices) {
+    if (hasUsage) {
+      // 兼容部分供应商在流末尾发送不含 choices 的纯 usage 帧。
+      return { ...(chunk as Record<string, unknown>), choices: [] } as OpenAIChunk
+    }
     throw createLlmRequestError({
       message: "OpenAI stream chunk must contain a choices array",
       code: "PROVIDER",
     })
   }
 
-  // 这里只检查响应外壳，具体字段的语义由 adapter 处理。
   return chunk as OpenAIChunk
 }
 
 type OpenAICompatibleResponse = {
+  error?: unknown
   choices?: Array<{
     message?: {
       content?: string | null
+      reasoning_content?: string | null
       tool_calls?: Array<{
         id: string
         function: { name: string; arguments: string }
@@ -93,45 +114,40 @@ export function createOpenAICompatibleRequest(
 }
 
 export async function callOpenAICompatibleModel(
-  connection: { baseUrl: string; apiKey: string },
+  connection: OpenAIConnection,
   request: Record<string, unknown>,
   signal?: AbortSignal,
 ): Promise<AssistantReply> {
-  let response: Response
+  const response = await postChatCompletions(connection, request, signal)
+
+  let body: OpenAICompatibleResponse
   try {
-    response = await fetch(
-      `${connection.baseUrl.replace(/\/+$/, "")}/chat/completions`,
-      {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: `Bearer ${connection.apiKey}`,
-        },
-        signal,
-        body: JSON.stringify(request),
-      },
-    )
+    body = (await response.json()) as OpenAICompatibleResponse
   } catch (error) {
     if (signal?.aborted) throw error
     throw createLlmRequestError({
-      message: error instanceof Error ? error.message : String(error),
-      code: "NETWORK",
+      message: `Invalid JSON response from LLM: ${errorMessage(error)}`,
+      code: "PROVIDER",
     }, { cause: error })
   }
 
-  if (!response.ok) {
-    throw await responseError(response)
+  if (body && typeof body === "object" && "error" in body && body.error != null) {
+    throw providerError(body.error)
   }
 
-  const body = (await response.json()) as OpenAICompatibleResponse
   const message = body.choices?.[0]?.message
   if (!message) {
-    throw new Error("LLM returned no assistant message")
+    throw createLlmRequestError({
+      message: "LLM returned no assistant message",
+      code: "PROVIDER",
+    })
   }
 
+  const usage = body.usage ? toOpenAICompatibleUsage(body.usage) : undefined
   return {
     role: "assistant",
     text: message.content ?? "",
+    ...(message.reasoning_content ? { reasoning: message.reasoning_content } : {}),
     ...(message.tool_calls?.length
       ? {
           toolCalls: message.tool_calls.map((call) => ({
@@ -141,15 +157,52 @@ export async function callOpenAICompatibleModel(
           })),
         }
       : {}),
-    ...(body.usage ? { usage: toUsage(body.usage) } : {}),
+    ...(usage ? { usage } : {}),
     ...(body.choices?.[0]?.finish_reason
       ? { finishReason: body.choices[0].finish_reason }
       : {}),
   }
 }
 
-function toUsage(usage: Record<string, unknown>) {
-  return {
+export async function* streamOpenAICompatibleModel(
+  connection: OpenAIConnection,
+  request: Record<string, unknown>,
+  signal?: AbortSignal,
+): AsyncGenerator<OpenAIChunk> {
+  const streamRequest = {
+    ...request,
+    stream: true,
+    stream_options: { include_usage: true },
+  }
+  const response = await postChatCompletions(connection, streamRequest, signal)
+
+  try {
+    for await (const data of parseSse(response.body)) {
+      yield parseOpenAIChunk(data)
+    }
+  } catch (error) {
+    if (signal?.aborted) throw error
+    throw normalizeLlmError(error)
+  }
+}
+
+export function toOpenAICompatibleUsage(
+  usage: Record<string, unknown>,
+): LlmUsage | undefined {
+  const promptDetails =
+    usage.prompt_tokens_details &&
+    typeof usage.prompt_tokens_details === "object" &&
+    !Array.isArray(usage.prompt_tokens_details)
+      ? (usage.prompt_tokens_details as Record<string, unknown>)
+      : undefined
+  const cachedTokens =
+    typeof usage.prompt_cache_hit_tokens === "number"
+      ? usage.prompt_cache_hit_tokens
+      : typeof promptDetails?.cached_tokens === "number"
+        ? promptDetails.cached_tokens
+        : undefined
+
+  const normalized: LlmUsage = {
     ...(typeof usage.prompt_tokens === "number"
       ? { inputTokens: usage.prompt_tokens }
       : {}),
@@ -159,14 +212,162 @@ function toUsage(usage: Record<string, unknown>) {
     ...(typeof usage.total_tokens === "number"
       ? { totalTokens: usage.total_tokens }
       : {}),
+    ...(cachedTokens !== undefined ? { cachedInputTokens: cachedTokens } : {}),
+  }
+  return Object.keys(normalized).length > 0 ? normalized : undefined
+}
+
+export function toOpenAICompatibleDelta(chunk: OpenAIChunk): LlmDelta | undefined {
+  const choice = chunk.choices[0]
+  const content = choice?.delta.content
+  const reasoning = choice?.delta.reasoning_content
+  const usage = chunk.usage ? toOpenAICompatibleUsage(chunk.usage) : undefined
+  const delta: LlmDelta = {
+    ...(typeof content === "string" && content.length > 0 ? { text: content } : {}),
+    ...(typeof reasoning === "string" && reasoning.length > 0
+      ? { reasoning }
+      : {}),
+    ...(choice?.finish_reason != null
+      ? { finishReason: choice.finish_reason }
+      : {}),
+    ...(choice?.delta.tool_calls?.length
+      ? {
+          toolCalls: choice.delta.tool_calls.map((call) => ({
+            index: call.index,
+            ...(call.id ? { id: call.id } : {}),
+            ...(call.function?.name ? { name: call.function.name } : {}),
+            ...(call.function?.arguments
+              ? { arguments: call.function.arguments }
+              : {}),
+          })),
+        }
+      : {}),
+    ...(usage ? { usage } : {}),
+  }
+  return Object.keys(delta).length > 0 ? delta : undefined
+}
+
+export type OpenAIProviderConfig = {
+  provider: string
+  baseUrlEnv: string
+  apiKeyEnv: string
+  modelEnv: string
+  contextWindowEnv: string
+  thinkingEnv?: string
+  extraBody?: (thinkingEnabled: boolean) => Record<string, unknown>
+  maxRetries?: number
+  baseRetryDelayMs?: number
+  timeoutMs?: number
+}
+
+/** 创建配置驱动的 OpenAI-Compatible Adapter（带 429/5xx/网络重试与超时）。 */
+export function createOpenAICompatibleAdapter(
+  config: OpenAIProviderConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): LlmAdapter {
+  const baseUrl = env[config.baseUrlEnv]?.trim()
+  const apiKey = env[config.apiKeyEnv]?.trim()
+  const model = env[config.modelEnv]?.trim()
+
+  if (!baseUrl || !apiKey || !model) {
+    throw new Error(
+      `Missing ${config.baseUrlEnv}, ${config.apiKeyEnv}, or ${config.modelEnv}`,
+    )
+  }
+
+  const rawContextWindow = env[config.contextWindowEnv]
+  const contextWindow = rawContextWindow
+    ? readPositiveIntEnv(rawContextWindow, 0) || undefined
+    : undefined
+  const thinkingEnabled = config.thinkingEnv
+    ? isTruthyEnv(env[config.thinkingEnv])
+    : false
+  const extraBody = config.extraBody?.(thinkingEnabled) ?? {}
+  const maxRetries = config.maxRetries ?? 2
+  const baseDelayMs = config.baseRetryDelayMs ?? 400
+  const connection: OpenAIConnection = {
+    baseUrl,
+    apiKey,
+    timeoutMs: config.timeoutMs ?? 120_000,
+  }
+
+  return {
+    model,
+    ...(contextWindow === undefined ? {} : { contextWindow }),
+    call(messages, tools, signal, system) {
+      const request = {
+        ...createOpenAICompatibleRequest(model, messages, tools, system),
+        ...extraBody,
+      }
+      return withRetry(
+        () => callOpenAICompatibleModel(connection, request, signal),
+        maxRetries,
+        baseDelayMs,
+        signal,
+      )
+    },
+    async *stream(messages, tools, signal, system) {
+      const request = {
+        ...createOpenAICompatibleRequest(model, messages, tools, system),
+        ...extraBody,
+      }
+      let attempt = 0
+      while (true) {
+        let emittedAny = false
+        try {
+          for await (const chunk of streamOpenAICompatibleModel(
+            connection,
+            request,
+            signal,
+          )) {
+            const delta = toOpenAICompatibleDelta(chunk)
+            if (delta) {
+              emittedAny = true
+              yield delta
+            }
+          }
+          return
+        } catch (error) {
+          if (
+            emittedAny ||
+            signal?.aborted ||
+            attempt >= maxRetries ||
+            !isRetryableLlmError(error)
+          ) {
+            throw error
+          }
+          await sleepWithSignal(retryDelay(baseDelayMs, attempt), signal)
+          attempt += 1
+        }
+      }
+    },
   }
 }
 
-export async function* streamOpenAICompatibleModel(
-  connection: { baseUrl: string; apiKey: string },
+/** 创建注册到 Cordis LlmService 的 OpenAI-Compatible Provider 插件。 */
+export function createOpenAICompatibleProviderPlugin(
+  config: OpenAIProviderConfig,
+) {
+  return {
+    name: config.provider,
+    inject: ["llm"] as const,
+
+    apply(ctx: Context) {
+      const adapter = createOpenAICompatibleAdapter(config)
+      ctx.effect(
+        () => ctx.llm.registerAdapter(config.provider, adapter),
+        `${config.provider} adapter registration`,
+      )
+    },
+  }
+}
+
+async function postChatCompletions(
+  connection: OpenAIConnection,
   request: Record<string, unknown>,
   signal?: AbortSignal,
-): AsyncGenerator<OpenAIChunk> {
+): Promise<Response> {
+  const effectiveSignal = combineSignalWithTimeout(signal, connection.timeoutMs)
   let response: Response
   try {
     response = await fetch(
@@ -177,14 +378,14 @@ export async function* streamOpenAICompatibleModel(
           "content-type": "application/json",
           authorization: `Bearer ${connection.apiKey}`,
         },
-        signal,
-        body: JSON.stringify({ ...request, stream: true }),
+        signal: effectiveSignal,
+        body: JSON.stringify(request),
       },
     )
   } catch (error) {
     if (signal?.aborted) throw error
     throw createLlmRequestError({
-      message: error instanceof Error ? error.message : String(error),
+      message: errorMessage(error),
       code: "NETWORK",
     }, { cause: error })
   }
@@ -192,15 +393,79 @@ export async function* streamOpenAICompatibleModel(
   if (!response.ok) {
     throw await responseError(response)
   }
+  return response
+}
 
-  try {
-    for await (const data of parseSse(response.body)) {
-      yield parseOpenAIChunk(data)
+function combineSignalWithTimeout(
+  signal: AbortSignal | undefined,
+  timeoutMs: number | undefined,
+): AbortSignal | undefined {
+  if (!timeoutMs || timeoutMs <= 0) return signal
+  const timeoutSignal = AbortSignal.timeout(timeoutMs)
+  return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
+}
+
+async function withRetry<T>(
+  operation: () => Promise<T>,
+  maxRetries: number,
+  baseDelayMs: number,
+  signal?: AbortSignal,
+): Promise<T> {
+  let attempt = 0
+  while (true) {
+    try {
+      return await operation()
+    } catch (error) {
+      if (
+        signal?.aborted ||
+        attempt >= maxRetries ||
+        !isRetryableLlmError(error)
+      ) {
+        throw error
+      }
+      await sleepWithSignal(retryDelay(baseDelayMs, attempt), signal)
+      attempt += 1
     }
-  } catch (error) {
-    if (signal?.aborted) throw error
-    throw normalizeLlmError(error)
   }
+}
+
+function isRetryableLlmError(error: unknown): boolean {
+  const failure = (error as Partial<LlmRequestError>)?.failure
+  if (!failure) return false
+  if (failure.code === "NETWORK" || failure.code === "QUOTA") return true
+  if (failure.status !== undefined && failure.status >= 500 && failure.status < 600) {
+    return true
+  }
+  return false
+}
+
+function retryDelay(baseDelayMs: number, attempt: number): number {
+  const jitter = Math.floor(Math.random() * Math.max(1, Math.floor(baseDelayMs * 0.25)))
+  return baseDelayMs * (2 ** attempt) + jitter
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason)
+      return
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal?.reason)
+    }
+    signal?.addEventListener("abort", onAbort, { once: true })
+  })
+}
+
+function isTruthyEnv(raw: string | undefined): boolean {
+  const normalized = raw?.trim().toLowerCase()
+  return normalized === "1" || normalized === "true" || normalized === "yes"
 }
 
 type ProviderErrorBody = {
@@ -230,28 +495,43 @@ function providerError(value: unknown, prefix?: string) {
 }
 
 async function responseError(response: Response) {
-  let body: unknown
+  let rawText = ""
   try {
-    body = await response.json()
+    rawText = await response.text()
   } catch {
-    body = undefined
+    rawText = ""
   }
+
+  let body: unknown
+  if (rawText.trim().length > 0) {
+    try {
+      body = JSON.parse(rawText)
+    } catch {
+      body = undefined
+    }
+  }
+
   const raw = asProviderErrorBody(body)
   const nested = raw?.error === undefined ? raw : asProviderErrorBody(raw.error)
   const providerCode = stringValue(nested?.code)
   const providerType = stringValue(nested?.type)
+  const fallbackSnippet = rawText.trim().slice(0, 200)
   const providerMessage = stringValue(nested?.message)
-    ?? `LLM request failed: HTTP ${response.status}`
+    ?? (fallbackSnippet ? `HTTP ${response.status}: ${fallbackSnippet}` : `LLM request failed: HTTP ${response.status}`)
   const detail = [providerCode, providerType, providerMessage]
     .filter((item): item is string => item !== undefined)
     .join(" ")
+
   // 按 dsh 的边界处理 HTTP 错误：只有 400 且供应商明确说明上下文
-  // 超限时才进入压缩；413、429 或其他状态不能仅凭相似文案触发重试。
-  const code: LlmErrorCode = response.status === 401 || response.status === 403
-    ? "AUTHENTICATION"
-    : response.status === 400 && isContextWindowExceededError(detail)
-      ? "CONTEXT_WINDOW_EXCEEDED"
-      : "PROVIDER"
+  // 超限时才进入压缩；429 映射为 QUOTA；413/5xx 不会仅凭文案触发压缩。
+  const code: LlmErrorCode =
+    response.status === 401 || response.status === 403
+      ? "AUTHENTICATION"
+      : response.status === 429
+        ? "QUOTA"
+        : response.status === 400 && isContextWindowExceededError(detail)
+          ? "CONTEXT_WINDOW_EXCEEDED"
+          : "PROVIDER"
   return createLlmRequestError({
     message: providerMessage,
     code,
@@ -280,7 +560,7 @@ function toOpenAICompatibleMessage(message: Message) {
     return {
       role: "assistant",
       content: message.text,
-      ...(message.toolCalls
+      ...(message.toolCalls?.length
         ? {
             tool_calls: message.toolCalls.map((call) => ({
               id: call.id,

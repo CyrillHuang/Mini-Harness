@@ -5,9 +5,10 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "mini-agent": "node --env-file=.env --import tsx mini-agent/index.ts",
-    "mini-agent:tui": "node --env-file=.env --import tsx mini-agent/index.ts",
-    "mini-agent:gui": "node --env-file=.env --import tsx mini-agent/index.ts --gui",
+    "test": "node --import tsx mini-agent/acceptance/run-all.ts",
+    "check": "tsc --noEmit && node --import tsx mini-agent/acceptance/run-all.ts",
+    "mini-agent": "node --env-file-if-exists=.env --import tsx mini-agent/index.ts",
+    "mini-agent:gui": "node --env-file-if-exists=.env --import tsx mini-agent/index.ts --gui",
     "acceptance:gui": "node --import tsx mini-agent/acceptance/gui.ts",
     "acceptance:streaming-agent": "node --import tsx mini-agent/acceptance/phase-streaming-agent.ts",
     "acceptance:streaming-protocol": "node --import tsx mini-agent/acceptance/phase-streaming-protocol.ts",
@@ -18,6 +19,8 @@
     "acceptance:agent-streaming-overflow": "node --import tsx mini-agent/acceptance/agent-streaming-overflow.ts",
     "acceptance:agent-concurrency": "node --import tsx mini-agent/acceptance/agent-concurrency.ts",
     "acceptance:agent-concurrency-abort": "node --import tsx mini-agent/acceptance/agent-concurrency-abort.ts",
+    "acceptance:background-job-wakeup": "node --import tsx mini-agent/acceptance/background-job-wakeup.ts",
+    "acceptance:subagent-approval-proxy": "node --import tsx mini-agent/acceptance/subagent-approval-proxy.ts",
     "acceptance:subagent-catalog": "node --import tsx mini-agent/acceptance/subagent-catalog.ts",
     "acceptance:tui-compaction-user": "node --import tsx mini-agent/acceptance/tui-compaction-user.ts",
     "acceptance:compaction-repeated": "node --import tsx mini-agent/acceptance/compaction-repeated.ts"

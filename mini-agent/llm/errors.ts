@@ -1,3 +1,5 @@
+import { errorMessage } from "../core/utils.js"
+
 /** LLM 请求失败的稳定分类，业务逻辑只依赖 code。 */
 export type LlmErrorCode =
   | "CONTEXT_WINDOW_EXCEEDED"
@@ -45,12 +47,6 @@ export function createLlmRequestError(
 /** 将未知异常收敛为统一错误，保留已有的结构化错误。 */
 export function normalizeLlmError(value: unknown): LlmRequestError {
   if (value instanceof LlmRequestError) return value
-  const message = value instanceof Error && value.message.length > 0
-    ? value.message
-    : String(value)
+  const message = errorMessage(value) || String(value)
   return new LlmRequestError({ message, code: "UNKNOWN" }, { cause: value })
-}
-
-export function isLlmRequestError(value: unknown): value is LlmRequestError {
-  return value instanceof LlmRequestError
 }
