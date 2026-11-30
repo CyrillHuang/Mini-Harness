@@ -3,6 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "packageManager": "pnpm@12.21.0",
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx mini-agent/acceptance/run-all.ts",
