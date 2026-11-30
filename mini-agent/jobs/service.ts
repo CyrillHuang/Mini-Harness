@@ -129,7 +129,7 @@ export class JobService extends Service {
 
   /**
    * 列出后台任务：
-   * - 不传 ownerSession：返回整个运行时所有任务（供 GUI/TUI 空闲守卫与状态栏使用）。
+   * - 不传 ownerSession：返回整个运行时所有任务（供 TUI 空闲守卫与状态栏使用）。
    * - 传入 ownerSession：仅返回该会话可见的任务（本会话或无主任务）。
    */
   list(ownerSession?: string): JobSnapshot[] {

@@ -8,8 +8,6 @@
     "test": "node --import tsx mini-agent/acceptance/run-all.ts",
     "check": "tsc --noEmit && node --import tsx mini-agent/acceptance/run-all.ts",
     "mini-agent": "node --env-file-if-exists=.env --import tsx mini-agent/index.ts",
-    "mini-agent:gui": "node --env-file-if-exists=.env --import tsx mini-agent/index.ts --gui",
-    "acceptance:gui": "node --import tsx mini-agent/acceptance/gui.ts",
     "acceptance:streaming-agent": "node --import tsx mini-agent/acceptance/phase-streaming-agent.ts",
     "acceptance:streaming-protocol": "node --import tsx mini-agent/acceptance/phase-streaming-protocol.ts",
     "acceptance:streaming-abort": "node --import tsx mini-agent/acceptance/phase-streaming-abort.ts",
@@ -31,8 +29,6 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
-    "@deepseek-ai/cordis": "4.0.2",
-    "dompurify": "^3.4.17",
-    "marked": "^18.1.2"
+    "@deepseek-ai/cordis": "4.0.2"
   }
 }
