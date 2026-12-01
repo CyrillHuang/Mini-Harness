@@ -28,11 +28,15 @@ import {
   isApprovalMode,
   loadApprovalMode,
   loadPermissionRules,
+  loadSandboxConfig,
   removePermissionRule,
   saveApprovalMode,
+  saveSandboxMode,
+  saveSandboxNetwork,
   settingsFilePath,
   suggestAllowRule,
 } from "./tools/permission-rules.js"
+import { isSandboxMode, probeSandbox } from "./tools/sandbox.js"
 import type { ToolCall } from "./types.js"
 
 declare module "@deepseek-ai/cordis" {
@@ -561,10 +565,17 @@ export class TuiPlugin extends Service {
 
   private refreshContextUsage(messages?: ReturnType<TuiPlugin["currentMessages"]>): void {
     const usage = this.ctx.agent.contextUsage(messages)
+    const sandbox = loadSandboxConfig()
+    const sandboxLabel = sandbox.mode === "workspace-write"
+      ? (sandbox.allowNetwork ? "sandbox:ws+net" : "sandbox:ws")
+      : sandbox.mode === "read-only"
+        ? (sandbox.allowNetwork ? "sandbox:ro+net" : "sandbox:ro")
+        : "sandbox:off"
     this.state.setContextUsage({
       ...usage,
       effort: this.ctx.providers.effort,
       approvalMode: loadApprovalMode(),
+      sandboxLabel,
     })
   }
 
@@ -722,6 +733,10 @@ export class TuiPlugin extends Service {
       const cacheInfo = ctxUsage.cacheHitRatio !== undefined
         ? `, cache ${Math.round(ctxUsage.cacheHitRatio * 100)}%`
         : ""
+      const sandbox = loadSandboxConfig()
+      const sandboxSummary = sandbox.mode === "off"
+        ? "off"
+        : `${sandbox.mode} (network: ${sandbox.allowNetwork ? "on" : "off"})`
       this.state.setNotice([
         `Session:    ${session.sessionName}`,
         `Session ID: ${session.sessionId}`,
@@ -729,6 +744,7 @@ export class TuiPlugin extends Service {
         `Log file:   ${logPath}`,
         `Model:      ${modelLabel}`,
         `Approval:   ${loadApprovalMode()}`,
+        `Sandbox:    ${sandboxSummary}`,
         `Context:    ${ctxPrefix}${ctxUsage.usedTokens} / ${ctxUsage.contextWindow} tokens (${ctxPct}%${cacheInfo})`,
         `History:    ${session.messages().length} visible messages / ${session.entries().length} log entries`,
         `Activity:   ${activeJobs} active job(s), ${subagentCount} subagent run(s)`,
@@ -788,6 +804,11 @@ export class TuiPlugin extends Service {
 
     if (name === "/mode") {
       await this.handleModeCommand(arg)
+      return
+    }
+
+    if (name === "/sandbox") {
+      await this.handleSandboxCommand(arg)
       return
     }
 
@@ -1048,6 +1069,67 @@ export class TuiPlugin extends Service {
       picked === "auto"
         ? "Approval mode set to: auto (L0 rules + L1 safety reviewer, fail-closed to manual approval)"
         : "Approval mode set to: default (L0 rules + ask before sensitive operations)",
+    )
+    this.renderer.render(this.state)
+  }
+
+  private async handleSandboxCommand(arg: string): Promise<void> {
+    const trimmed = arg.trim().toLowerCase()
+    const probe = probeSandbox(true)
+
+    if (trimmed === "net on" || trimmed === "net off") {
+      const allowNetwork = trimmed === "net on"
+      const updated = saveSandboxNetwork(allowNetwork)
+      this.refreshContextUsage()
+      this.state.setNotice(
+        `Sandbox network set to: ${updated.allowNetwork ? "on (allowed)" : "off (offline)"}  [mode: ${updated.mode}]`,
+      )
+      this.renderer.render(this.state)
+      return
+    }
+
+    if (trimmed) {
+      if (!isSandboxMode(trimmed)) {
+        this.state.setNotice(
+          `Unsupported sandbox setting: ${arg}\nUsage: /sandbox [off|workspace-write|read-only|net on|net off]`,
+        )
+        this.renderer.render(this.state)
+        return
+      }
+      const updated = saveSandboxMode(trimmed)
+      this.refreshContextUsage()
+      const warn = updated.mode !== "off" && !probe.available
+        ? `\nWarning (fail-loud): ${probe.reason}`
+        : ""
+      this.state.setNotice(
+        `Sandbox mode set to: ${updated.mode}  (network: ${updated.allowNetwork ? "on" : "off"})${warn}`,
+      )
+      this.renderer.render(this.state)
+      return
+    }
+
+    if (!this.runOverlay) return
+    const current = loadSandboxConfig()
+    const picked = await this.runOverlay((signal) =>
+      this.providerPicker.pickSandboxMode(current, probe, signal),
+    )
+    if (!picked) return
+    if (picked.kind === "network") {
+      const updated = saveSandboxNetwork(picked.allowNetwork)
+      this.refreshContextUsage()
+      this.state.setNotice(
+        `Sandbox network set to: ${updated.allowNetwork ? "on (allowed)" : "off (offline)"}  [mode: ${updated.mode}]`,
+      )
+      this.renderer.render(this.state)
+      return
+    }
+    const updated = saveSandboxMode(picked.mode)
+    this.refreshContextUsage()
+    const warn = updated.mode !== "off" && !probe.available
+      ? `\nWarning (fail-loud): ${probe.reason}`
+      : ""
+    this.state.setNotice(
+      `Sandbox mode set to: ${updated.mode}  (network: ${updated.allowNetwork ? "on" : "off"})${warn}`,
     )
     this.renderer.render(this.state)
   }

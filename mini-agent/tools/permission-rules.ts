@@ -3,6 +3,13 @@ import { join, posix, relative, resolve } from "node:path"
 import { readJsonSafeSync, writeJsonAtomicSync } from "../core/fs-atomic.js"
 import { agentStateDir } from "../session/storage-path.js"
 import type { ToolExecution } from "../types.js"
+import {
+  DEFAULT_SANDBOX_MODE,
+  DEFAULT_SANDBOX_NETWORK,
+  isSandboxMode,
+  type SandboxConfig,
+  type SandboxMode,
+} from "./sandbox.js"
 
 export type PermissionAction = "deny" | "ask" | "allow"
 export type ApprovalMode = "default" | "auto"
@@ -49,11 +56,18 @@ let cachedFile: {
   mtimeMs: number
   rules: PermissionRules
   mode: ApprovalMode
+  sandbox: SandboxConfig
 } | undefined
+
+const DEFAULT_SANDBOX_CONFIG: SandboxConfig = Object.freeze({
+  mode: DEFAULT_SANDBOX_MODE,
+  allowNetwork: DEFAULT_SANDBOX_NETWORK,
+})
 
 function loadCachedSettings(env: NodeJS.ProcessEnv = process.env): {
   rules: PermissionRules
   mode: ApprovalMode
+  sandbox: SandboxConfig
 } {
   const file = settingsFilePath(env)
   let mtimeMs = -1
@@ -61,16 +75,17 @@ function loadCachedSettings(env: NodeJS.ProcessEnv = process.env): {
     mtimeMs = statSync(file).mtimeMs
   } catch {
     cachedFile = undefined
-    return { rules: EMPTY_RULES, mode: DEFAULT_APPROVAL_MODE }
+    return { rules: EMPTY_RULES, mode: DEFAULT_APPROVAL_MODE, sandbox: DEFAULT_SANDBOX_CONFIG }
   }
   if (cachedFile && cachedFile.path === file && cachedFile.mtimeMs === mtimeMs) {
-    return { rules: cachedFile.rules, mode: cachedFile.mode }
+    return { rules: cachedFile.rules, mode: cachedFile.mode, sandbox: cachedFile.sandbox }
   }
   const raw = readJsonSafeSync(file)
   const rules = extractPermissionRules(raw)
   const mode = extractApprovalMode(raw)
-  cachedFile = { path: file, mtimeMs, rules, mode }
-  return { rules, mode }
+  const sandbox = extractSandboxConfig(raw)
+  cachedFile = { path: file, mtimeMs, rules, mode, sandbox }
+  return { rules, mode, sandbox }
 }
 
 /** 读取 settings.json 中的 L0 permissions 规则（按文件 mtimeMs 缓存，手改文件即刻生效）。 */
@@ -81,6 +96,11 @@ export function loadPermissionRules(env: NodeJS.ProcessEnv = process.env): Permi
 /** 读取 settings.json 中的审批模式（默认 default）。 */
 export function loadApprovalMode(env: NodeJS.ProcessEnv = process.env): ApprovalMode {
   return loadCachedSettings(env).mode
+}
+
+/** 读取 settings.json 中的 OS 沙箱配置（DSH 风格默认 workspace-write + 断网）。 */
+export function loadSandboxConfig(env: NodeJS.ProcessEnv = process.env): SandboxConfig {
+  return loadCachedSettings(env).sandbox
 }
 
 /** 原子写入审批模式到 settings.json，保留其它字段。 */
@@ -97,6 +117,42 @@ export function saveApprovalMode(
   })
   cachedFile = undefined
   return mode
+}
+
+/** 原子写入 OS 沙箱模式到 settings.json，保留其它字段。 */
+export function saveSandboxMode(
+  mode: SandboxMode,
+  env: NodeJS.ProcessEnv = process.env,
+): SandboxConfig {
+  const file = settingsFilePath(env)
+  const existing = readSettingsObject(file)
+  const current = extractSandboxConfig(existing)
+  writeJsonAtomicSync(file, {
+    ...existing,
+    version: 1,
+    sandboxMode: mode,
+    sandboxNetwork: current.allowNetwork,
+  })
+  cachedFile = undefined
+  return Object.freeze({ mode, allowNetwork: current.allowNetwork })
+}
+
+/** 原子写入沙箱网络开关到 settings.json，保留其它字段。 */
+export function saveSandboxNetwork(
+  allowNetwork: boolean,
+  env: NodeJS.ProcessEnv = process.env,
+): SandboxConfig {
+  const file = settingsFilePath(env)
+  const existing = readSettingsObject(file)
+  const current = extractSandboxConfig(existing)
+  writeJsonAtomicSync(file, {
+    ...existing,
+    version: 1,
+    sandboxMode: current.mode,
+    sandboxNetwork: allowNetwork,
+  })
+  cachedFile = undefined
+  return Object.freeze({ mode: current.mode, allowNetwork })
 }
 
 /** 原子写入 permissions 段到 settings.json，保留 defaultProvider / defaultEffort / models 等其它配置。 */
@@ -349,6 +405,18 @@ function extractApprovalMode(raw: unknown): ApprovalMode {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return DEFAULT_APPROVAL_MODE
   const mode = (raw as Record<string, unknown>).approvalMode
   return typeof mode === "string" && isApprovalMode(mode) ? mode : DEFAULT_APPROVAL_MODE
+}
+
+function extractSandboxConfig(raw: unknown): SandboxConfig {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return DEFAULT_SANDBOX_CONFIG
+  const obj = raw as Record<string, unknown>
+  const mode = typeof obj.sandboxMode === "string" && isSandboxMode(obj.sandboxMode)
+    ? obj.sandboxMode
+    : DEFAULT_SANDBOX_MODE
+  const allowNetwork = typeof obj.sandboxNetwork === "boolean"
+    ? obj.sandboxNetwork
+    : DEFAULT_SANDBOX_NETWORK
+  return Object.freeze({ mode, allowNetwork })
 }
 
 function extractPermissionRules(raw: unknown): PermissionRules {

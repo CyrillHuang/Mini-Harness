@@ -117,6 +117,7 @@ export type ContextUsageSnapshot = Readonly<{
   model: string
   effort?: string
   approvalMode?: string
+  sandboxLabel?: string
   usedTokens: number
   contextWindow: number
   ratio: number

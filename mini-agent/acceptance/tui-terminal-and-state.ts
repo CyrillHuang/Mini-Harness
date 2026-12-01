@@ -55,9 +55,10 @@ assert.ok(!rendered.includes("\x1b[2J"), "renderer must not emit full-screen cle
 assert.ok(rendered.includes("\x1b[?2026h") && rendered.includes("\x1b[?2026l"), "renderer should wrap frame in synchronized output")
 
 // 4. Claude Code-style slash command matching & menu rendering
-assert.equal(matchSlashCommands("/").length, 15)
+assert.equal(matchSlashCommands("/").length, 16)
 assert.equal(matchSlashCommands("/ef")[0]?.name, "/effort")
 assert.equal(matchSlashCommands("/mod").map((c) => c.name).includes("/mode"), true)
+assert.equal(matchSlashCommands("/sa")[0]?.name, "/sandbox")
 assert.equal(matchSlashCommands("/per")[0]?.name, "/permissions")
 assert.deepEqual(matchSlashCommands("/pro").slice(0, 2).map((c) => c.name), ["/prompt", "/provider"])
 assert.equal(matchSlashCommands("/prom")[0]?.name, "/prompt")
@@ -278,14 +279,16 @@ thinkState.setContextUsage({
   model: "deepseek-chat",
   effort: "high",
   approvalMode: "auto",
+  sandboxLabel: "sandbox:ws",
   usedTokens: 24800,
   contextWindow: 65536,
   ratio: 0.38,
   baselineKind: "usage",
   cacheHitRatio: 0.82,
 })
-thinkRenderer.render(thinkState)
-assert.ok(thinkFrame.includes("deepseek-chat · high · auto"))
+const wideRenderer = new TuiRenderer((chunk) => { thinkFrame = chunk }, createTuiTheme(false), () => 24, () => 96)
+wideRenderer.render(thinkState)
+assert.ok(thinkFrame.includes("deepseek-chat · high · auto · sandbox:ws"))
 assert.ok(thinkFrame.includes("[████░░░░░░] 38% (24.8k/65.5k · cache 82%)"))
 
 console.log("tui terminal and state acceptance passed")

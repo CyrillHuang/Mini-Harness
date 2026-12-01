@@ -2,6 +2,8 @@ import { spawn } from "node:child_process"
 import type { JobService } from "../jobs/service.js"
 import type { JobOwner } from "../jobs/types.js"
 import type { Tool } from "../types.js"
+import { loadSandboxConfig } from "./permission-rules.js"
+import { confineBashCommand } from "./sandbox.js"
 
 const DEFAULT_TIMEOUT_MS = 60_000
 const MAX_TIMEOUT_MS = 600_000
@@ -105,13 +107,6 @@ export function createBashTool(
   }
 }
 
-function shellSpec(): { shell: string; args: string[] } {
-  if (process.platform === "win32") {
-    return { shell: process.env.ComSpec || "cmd.exe", args: ["/d", "/s", "/c"] }
-  }
-  return { shell: process.env.SHELL || "/bin/bash", args: ["-lc"] }
-}
-
 function killProcessGroup(pid: number | undefined, sig: NodeJS.Signals): void {
   if (!pid) return
   if (process.platform !== "win32") {
@@ -142,9 +137,17 @@ function runSpawnedCommand(options: {
       return
     }
 
-    const { shell, args } = shellSpec()
-    const child = spawn(shell, [...args, options.command], {
+    let spec: ReturnType<typeof confineBashCommand>
+    try {
+      spec = confineBashCommand(options.command, options.cwd, loadSandboxConfig())
+    } catch (error) {
+      reject(error)
+      return
+    }
+
+    const child = spawn(spec.command, spec.args, {
       cwd: options.cwd,
+      env: spec.env,
       stdio: ["ignore", "pipe", "pipe"],
       detached: process.platform !== "win32",
     })

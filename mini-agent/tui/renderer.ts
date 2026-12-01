@@ -630,7 +630,7 @@ export function formatContextStatusBar(
   const modelLabel = usage.model && usage.model !== "(not selected)"
     ? usage.model
     : usage.provider
-  const leftRaw = [modelLabel, usage.effort, usage.approvalMode]
+  const leftRaw = [modelLabel, usage.effort, usage.approvalMode, usage.sandboxLabel]
     .filter((part): part is string => Boolean(part))
     .join(" · ")
   const rightRaw = `${barText} ${detailText}`
