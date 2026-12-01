@@ -42,6 +42,21 @@ export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
     description: "Switch reasoning effort (off, low, high, max)",
   },
   {
+    name: "/mode",
+    usage: "/mode [default|auto]",
+    description: "Switch approval mode (default: ask sensitive, auto: L1 safety reviewer)",
+  },
+  {
+    name: "/sandbox",
+    usage: "/sandbox [off|workspace-write|read-only|net on|net off]",
+    description: "Configure OS process sandbox for bash (bwrap / sandbox-exec)",
+  },
+  {
+    name: "/permissions",
+    usage: "/permissions [allow|ask|deny|remove <rule>]",
+    description: "Inspect or edit L0 permission rules in settings.json",
+  },
+  {
     name: "/jobs",
     usage: "/jobs",
     description: "List background jobs in the current session",

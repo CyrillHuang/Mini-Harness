@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { emitKeypressEvents } from "node:readline"
 import { PassThrough } from "node:stream"
 import { matchSlashCommands, parseSlashCommand } from "../tui/commands.js"
-import { TuiRenderer } from "../tui/renderer.js"
+import { formatContextStatusBar, TuiRenderer } from "../tui/renderer.js"
 import { buildResumeRows } from "../tui/resume-picker.js"
 import { thinkingToggleId, TuiState } from "../tui/state.js"
 import {
@@ -55,8 +55,11 @@ assert.ok(!rendered.includes("\x1b[2J"), "renderer must not emit full-screen cle
 assert.ok(rendered.includes("\x1b[?2026h") && rendered.includes("\x1b[?2026l"), "renderer should wrap frame in synchronized output")
 
 // 4. Claude Code-style slash command matching & menu rendering
-assert.equal(matchSlashCommands("/").length, 13)
+assert.equal(matchSlashCommands("/").length, 16)
 assert.equal(matchSlashCommands("/ef")[0]?.name, "/effort")
+assert.equal(matchSlashCommands("/mod").map((c) => c.name).includes("/mode"), true)
+assert.equal(matchSlashCommands("/sa")[0]?.name, "/sandbox")
+assert.equal(matchSlashCommands("/per")[0]?.name, "/permissions")
 assert.deepEqual(matchSlashCommands("/pro").slice(0, 2).map((c) => c.name), ["/prompt", "/provider"])
 assert.equal(matchSlashCommands("/prom")[0]?.name, "/prompt")
 assert.equal(matchSlashCommands("/prov")[0]?.name, "/provider")
@@ -194,7 +197,7 @@ assert.equal(events.at(-1)?.key.name, "paste-end")
 // 8. Live streaming reasoning & auto-collapsed expandable thinking block
 const thinkState = new TuiState()
 let thinkFrame = ""
-const thinkRenderer = new TuiRenderer((chunk) => { thinkFrame = chunk }, createTuiTheme(false), () => 24, () => 70)
+const thinkRenderer = new TuiRenderer((chunk) => { thinkFrame = chunk }, createTuiTheme(false), () => 24, () => 80)
 thinkState.begin("Solve puzzle")
 thinkState.append({ reasoning: "Step A: analyze constraints\nStep B: check edge cases" })
 thinkRenderer.render(thinkState)
@@ -220,5 +223,72 @@ thinkState.toggleTool(thinkingToggleId(1))
 thinkRenderer.render(thinkState)
 assert.ok(thinkFrame.includes("v thinking ("))
 assert.ok(thinkFrame.includes("│ Step A: analyze constraints"))
+
+// 9. Context usage progress bar (estimated vs usage-anchored, cache %, color thresholds)
+const plainTheme = createTuiTheme(false)
+const estBar = formatContextStatusBar(
+  {
+    provider: "deepseek",
+    model: "deepseek-chat",
+    effort: "high",
+    usedTokens: 1500,
+    contextWindow: 65536,
+    ratio: 1500 / 65536,
+    baselineKind: "estimated",
+  },
+  80,
+  plainTheme,
+)
+assert.ok(estBar.includes("deepseek-chat · high"))
+assert.ok(estBar.includes("(~1.5k/65.5k)"))
+
+const anchoredBar = formatContextStatusBar(
+  {
+    provider: "deepseek",
+    model: "deepseek-chat",
+    effort: "high",
+    usedTokens: 45875,
+    contextWindow: 65536,
+    ratio: 0.7,
+    baselineKind: "usage",
+    cacheHitRatio: 0.82,
+  },
+  80,
+  theme,
+)
+assert.ok(anchoredBar.includes("\x1b[33m"), "60-79% usage should paint warning yellow")
+assert.ok(anchoredBar.includes("(45.9k/65.5k · cache 82%)"))
+
+const highBar = formatContextStatusBar(
+  {
+    provider: "deepseek",
+    model: "deepseek-chat",
+    effort: "max",
+    usedTokens: 56000,
+    contextWindow: 65536,
+    ratio: 0.85,
+    baselineKind: "usage",
+  },
+  80,
+  theme,
+)
+assert.ok(highBar.includes("\x1b[31m"), ">= 80% usage should paint error red")
+
+thinkState.setContextUsage({
+  provider: "deepseek",
+  model: "deepseek-chat",
+  effort: "high",
+  approvalMode: "auto",
+  sandboxLabel: "sandbox:ws",
+  usedTokens: 24800,
+  contextWindow: 65536,
+  ratio: 0.38,
+  baselineKind: "usage",
+  cacheHitRatio: 0.82,
+})
+const wideRenderer = new TuiRenderer((chunk) => { thinkFrame = chunk }, createTuiTheme(false), () => 24, () => 96)
+wideRenderer.render(thinkState)
+assert.ok(thinkFrame.includes("deepseek-chat · high · auto · sandbox:ws"))
+assert.ok(thinkFrame.includes("[████░░░░░░] 38% (24.8k/65.5k · cache 82%)"))
 
 console.log("tui terminal and state acceptance passed")

@@ -2,6 +2,7 @@ export type TuiTheme = {
   assistant: (text: string) => string
   tool: (text: string) => string
   result: (text: string) => string
+  success: (text: string) => string
   error: (text: string) => string
   warning: (text: string) => string
   muted: (text: string) => string
@@ -18,6 +19,7 @@ export function createTuiTheme(color: boolean): TuiTheme {
     assistant: (text) => paint(36, text),
     tool: (text) => paint(35, text),
     result: (text) => paint(90, text),
+    success: (text) => paint(32, text),
     error: (text) => paint(31, text),
     warning: (text) => paint(33, text),
     muted: (text) => paint(90, text),

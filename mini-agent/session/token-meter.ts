@@ -1,6 +1,7 @@
 import type { Message } from "../types.js"
 
 export type RequestEnvelope = Readonly<{
+  sessionId?: string
   provider: string
   model: string
   systemPrompt: string
@@ -29,6 +30,7 @@ export type UsageAnchoredTokenMeter = TokenMeter & {
     envelope?: RequestEnvelope,
   ): TokenMeasurement
   recordUsage(sample: ProviderUsageSample): boolean
+  reset(): void
 }
 
 /** 创建不依赖具体模型 tokenizer 的保守估算器（对 ASCII 与 CJK 分别加权）。 */
@@ -107,6 +109,9 @@ export function createUsageAnchoredTokenMeter(
       }
       return true
     },
+    reset() {
+      anchor = undefined
+    },
   }
 }
 
@@ -138,6 +143,7 @@ function estimateEnvelope(
 
 function sameEnvelope(left: RequestEnvelope, right: RequestEnvelope): boolean {
   return (
+    left.sessionId === right.sessionId &&
     left.provider === right.provider &&
     left.model === right.model &&
     left.systemPrompt === right.systemPrompt &&

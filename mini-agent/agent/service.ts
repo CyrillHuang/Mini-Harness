@@ -112,6 +112,19 @@ export type AgentOptions = {
   compaction?: AgentCompactionOptions
 }
 
+export type ContextUsageSnapshot = Readonly<{
+  provider: string
+  model: string
+  effort?: string
+  approvalMode?: string
+  sandboxLabel?: string
+  usedTokens: number
+  contextWindow: number
+  ratio: number
+  baselineKind: "estimated" | "usage"
+  cacheHitRatio?: number
+}>
+
 export type AgentCompactionOptions = {
   enabled?: boolean
   contextWindow?: number
@@ -240,11 +253,52 @@ export class AgentPlugin extends Service {
     const signal = this.phase.kind === "running"
       ? this.phase.abort.signal
       : undefined
-    return this.session.compact(
+    const result = await this.session.compact(
       plan,
       (messages) => this.summarizeMessages(messages, signal),
       turn ?? (this.phase.kind === "running" ? this.phase.turn : null),
     )
+    this.usageMeter?.reset()
+    return result
+  }
+
+  /** 返回当前会话的上下文 Token 占用快照（支持已校准锚点与实时增量估算）。 */
+  contextUsage(overrideMessages?: readonly Message[]): ContextUsageSnapshot {
+    const session = this.context.sessions.currentOrUndefined()
+    const assembly = this.context.prompt.assemble()
+    const envelope = this.requestEnvelope(assembly.system, assembly.tools, session?.sessionId)
+    const policy = this.currentCompactionPolicy()
+    const baseMessages = session ? session.messages() : []
+    const messages = overrideMessages ?? baseMessages
+
+    const measured = this.usageMeter
+      ? this.usageMeter.measureDetails(messages, envelope)
+      : {
+          totalTokens: this.tokenMeter.measure(messages, envelope),
+          baselineKind: "estimated" as const,
+        }
+
+    let cacheHitRatio: number | undefined
+    for (let i = baseMessages.length - 1; i >= 0; i -= 1) {
+      const msg = baseMessages[i]
+      if (msg?.role === "assistant" && msg.usage?.inputTokens && msg.usage.inputTokens > 0) {
+        if (msg.usage.cachedInputTokens !== undefined) {
+          cacheHitRatio = Math.max(0, Math.min(1, msg.usage.cachedInputTokens / msg.usage.inputTokens))
+        }
+        break
+      }
+    }
+
+    const contextWindow = policy.contextWindow
+    return Object.freeze({
+      provider: envelope.provider,
+      model: envelope.model,
+      usedTokens: measured.totalTokens,
+      contextWindow,
+      ratio: contextWindow > 0 ? measured.totalTokens / contextWindow : 0,
+      baselineKind: measured.baselineKind,
+      ...(cacheHitRatio !== undefined ? { cacheHitRatio } : {}),
+    })
   }
 
   /** 只调用模型生成摘要，不写入 Session；自动截断超大历史防止二次溢出。 */
@@ -416,9 +470,11 @@ export class AgentPlugin extends Service {
   private requestEnvelope(
     system: string,
     tools: ReturnType<typeof this.context.prompt.assemble>["tools"],
+    sessionId = this.context.sessions.currentOrUndefined()?.sessionId,
   ): RequestEnvelope {
     const modelInfo = this.readModelInfo()
     return {
+      ...(sessionId ? { sessionId } : {}),
       provider: modelInfo.provider,
       model: modelInfo.model,
       systemPrompt: system,
