@@ -7,6 +7,7 @@ import {
   type Session,
   type TurnEndReason,
 } from "../session/session.js"
+import { TurnUndoTracker } from "../session/undo.js"
 import type {
   CompactionPlan,
   CompactionPolicy,
@@ -140,6 +141,34 @@ export type AgentRunResult = {
   reason: TurnEndReason
 }
 
+export type ManualCompactionOutcome =
+  | Readonly<{
+      compacted: true
+      result: CompactionResult
+      beforeTokens: number
+      afterTokens: number
+      beforeMessages: number
+      afterMessages: number
+    }>
+  | Readonly<{
+      compacted: false
+      reason: "empty" | "already-compacted" | "pending-tools"
+    }>
+
+export type UndoTurnOutcome =
+  | Readonly<{
+      undone: true
+      turn: number
+      userPrompt?: string
+      restoredFiles: string[]
+      untrackedBashCount: number
+    }>
+  | Readonly<{
+      undone: false
+      reason: "empty" | "running" | "compacted" | "missing-snapshot"
+      turn?: number
+    }>
+
 const SUMMARY_SYSTEM_PROMPT = `You summarize conversation history for a later assistant turn.
 
 Preserve:
@@ -165,6 +194,7 @@ export class AgentPlugin extends Service {
   private readonly retainRatio: number
   private readonly tokenMeter: TokenMeter
   private readonly usageMeter?: UsageAnchoredTokenMeter
+  private readonly undoTracker = new TurnUndoTracker()
 
   constructor(
     ctx: Context,
@@ -195,6 +225,20 @@ export class AgentPlugin extends Service {
         this.handleRequestError(payload, next)),
       "agent context overflow recovery",
     )
+    this.context.effect(
+      () => this.context.on("tools/execute", (exec, next) =>
+        this.undoTracker.interceptToolExecute(
+          exec,
+          next,
+          this.context.sessions.currentOrUndefined()?.cwd,
+        )),
+      "agent turn file undo snapshots",
+    )
+  }
+
+  /** 将当前子 Agent 运行期的文件写入快照归并到父 Agent 的活跃 Turn 中。 */
+  forwardUndoTo(parent: AgentPlugin): void {
+    this.undoTracker.forwardTo(parent.undoTracker)
   }
 
   get status(): "idle" | "running" {
@@ -249,17 +293,104 @@ export class AgentPlugin extends Service {
   async compact(
     plan: CompactionPlan,
     turn?: number | null,
+    focus?: string,
+    signal?: AbortSignal,
   ): Promise<CompactionResult> {
-    const signal = this.phase.kind === "running"
-      ? this.phase.abort.signal
-      : undefined
+    const effectiveSignal = signal ?? (
+      this.phase.kind === "running"
+        ? this.phase.abort.signal
+        : undefined
+    )
     const result = await this.session.compact(
       plan,
-      (messages) => this.summarizeMessages(messages, signal),
+      (messages) => this.summarizeMessages(messages, effectiveSignal, focus),
       turn ?? (this.phase.kind === "running" ? this.phase.turn : null),
     )
     this.usageMeter?.reset()
     return result
+  }
+
+  /** 手动触发整个当前可见上下文的压缩，支持附加保留重点说明。 */
+  async compactNow(options: {
+    focus?: string
+    signal?: AbortSignal
+  } = {}): Promise<ManualCompactionOutcome> {
+    if (this.phase.kind !== "idle") {
+      throw new Error("Cannot compact while Agent is running")
+    }
+    const messages = this.session.messages()
+    if (messages.length === 0) {
+      return { compacted: false, reason: "empty" }
+    }
+    const pairing = this.session.toolCallPairs()
+    if (pairing.pendingCallSeqs.length > 0) {
+      return { compacted: false, reason: "pending-tools" }
+    }
+
+    const assembly = this.context.prompt.assemble()
+    const envelope = this.requestEnvelope(assembly.system, assembly.tools)
+    const plan = this.session.planCompaction(
+      "manual",
+      this.currentCompactionPolicy(),
+      this.tokenMeter,
+      envelope,
+    )
+    if (!plan) {
+      return { compacted: false, reason: "already-compacted" }
+    }
+
+    const beforeMessages = messages.length
+    const beforeTokens = this.contextUsage(messages).usedTokens
+    const focus = options.focus?.trim() || undefined
+    const result = await this.compact(plan, null, focus, options.signal)
+    const afterSurface = this.session.messages()
+    const afterTokens = this.contextUsage(afterSurface).usedTokens
+    return {
+      compacted: true,
+      result,
+      beforeTokens,
+      afterTokens,
+      beforeMessages,
+      afterMessages: afterSurface.length,
+    }
+  }
+
+  /** 撤销最近一轮已完成的 Turn，并无损还原该轮 write / edit 改动的文件。 */
+  async undoLastTurn(): Promise<UndoTurnOutcome> {
+    if (this.phase.kind !== "idle") {
+      return { undone: false, reason: "running" }
+    }
+    const session = this.session
+    const inspection = session.inspectUndoableTurn()
+    if (!inspection.canUndo) {
+      return { undone: false, reason: inspection.reason }
+    }
+
+    const hasSnapshot = this.undoTracker.hasSnapshot(session.sessionId, inspection.turn)
+    if (inspection.hadExternalMutations && !hasSnapshot) {
+      return {
+        undone: false,
+        reason: "missing-snapshot",
+        turn: inspection.turn,
+      }
+    }
+
+    const restored = await this.undoTracker.restoreTurn(
+      session.sessionId,
+      inspection.turn,
+      session.cwd,
+    )
+
+    await session.recordUndo(inspection.turn, restored.restoredFiles)
+    this.usageMeter?.reset()
+
+    return {
+      undone: true,
+      turn: inspection.turn,
+      ...(inspection.userPrompt !== undefined ? { userPrompt: inspection.userPrompt } : {}),
+      restoredFiles: restored.restoredFiles,
+      untrackedBashCount: restored.untrackedBashCount,
+    }
   }
 
   /** 返回当前会话的上下文 Token 占用快照（支持已校准锚点与实时增量估算）。 */
@@ -305,6 +436,7 @@ export class AgentPlugin extends Service {
   async summarizeMessages(
     messages: Message[],
     signal?: AbortSignal,
+    focus?: string,
   ): Promise<string> {
     if (messages.length === 0) {
       throw new Error("Cannot summarize an empty message list")
@@ -322,12 +454,15 @@ export class AgentPlugin extends Service {
       role: "user",
       text: transcriptText,
     }]
+    const systemPrompt = focus?.trim()
+      ? `${SUMMARY_SYSTEM_PROMPT}\n\nAdditional user focus instructions (prioritize preserving these details):\n${focus.trim()}`
+      : SUMMARY_SYSTEM_PROMPT
     const reply = await this.context.llm.request(
       this.options.provider,
       transcript,
       [],
       signal,
-      SUMMARY_SYSTEM_PROMPT,
+      systemPrompt,
     )
     signal?.throwIfAborted()
 
@@ -725,6 +860,7 @@ export class AgentPlugin extends Service {
     const maxSteps = this.options.maxSteps ?? 8
 
     await this.session.append({ type: "turn/start", data: { turn } })
+    this.undoTracker.beginTurn(this.session.sessionId, turn)
     emitSafelyFrom(this.context, this, "agent/turn-start", { turn })
 
     try {
@@ -808,6 +944,7 @@ export class AgentPlugin extends Service {
       }
       throw error
     } finally {
+      this.undoTracker.commitTurn(this.session.sessionId, turn)
       await this.session.append({ type: "turn/end", data: { turn, reason } }).catch(() => undefined)
       emitSafelyFrom(this.context, this, "agent/turn-end", { turn, reason })
     }

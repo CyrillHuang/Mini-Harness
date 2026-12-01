@@ -304,4 +304,13 @@ export class TuiState {
     this.pendingReasoning = ""
     this.reason = reason
   }
+
+  /** 撤销上一轮后清理瞬态错误原因与已失效的工具展开/子轨迹缓存。 */
+  applyUndo(previousReason: TurnEndReason | undefined): void {
+    this.pendingUserText = ""
+    this.pendingText = ""
+    this.pendingReasoning = ""
+    this.reason = previousReason
+    this.lastAssistantSeq = -1
+  }
 }

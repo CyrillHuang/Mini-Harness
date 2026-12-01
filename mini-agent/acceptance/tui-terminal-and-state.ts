@@ -55,7 +55,10 @@ assert.ok(!rendered.includes("\x1b[2J"), "renderer must not emit full-screen cle
 assert.ok(rendered.includes("\x1b[?2026h") && rendered.includes("\x1b[?2026l"), "renderer should wrap frame in synchronized output")
 
 // 4. Claude Code-style slash command matching & menu rendering
-assert.equal(matchSlashCommands("/").length, 16)
+assert.equal(matchSlashCommands("/").length, 19)
+assert.equal(matchSlashCommands("/cl")[0]?.name, "/clear")
+assert.equal(matchSlashCommands("/com")[0]?.name, "/compact")
+assert.equal(matchSlashCommands("/un")[0]?.name, "/undo")
 assert.equal(matchSlashCommands("/ef")[0]?.name, "/effort")
 assert.equal(matchSlashCommands("/mod").map((c) => c.name).includes("/mode"), true)
 assert.equal(matchSlashCommands("/sa")[0]?.name, "/sandbox")

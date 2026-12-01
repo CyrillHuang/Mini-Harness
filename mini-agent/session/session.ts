@@ -10,9 +10,11 @@ import { errorMessage, isSessionLineage } from "../core/utils.js"
 import type { ApprovalOutcome } from "../tools/permission.js"
 import type { SessionStore } from "./store.js"
 import {
+  activeLogEntries,
   deriveMessages,
   deriveSurfaceEntries,
   lastAssistantText as findLastAssistantText,
+  undoneTurnNumbers,
   validateToolCallPairs,
 } from "./projection.js"
 import type { ToolPairValidation } from "./projection.js"
@@ -64,6 +66,18 @@ export type SessionModelConfig = Readonly<{
   model?: string
   effort?: string
 }>
+
+export type UndoTurnInspection =
+  | Readonly<{
+      canUndo: true
+      turn: number
+      userPrompt?: string
+      hadExternalMutations: boolean
+    }>
+  | Readonly<{
+      canUndo: false
+      reason: "empty" | "running" | "compacted"
+    }>
 
 export type SessionEventMap = {
   "session/start": {
@@ -133,6 +147,10 @@ export type SessionEventMap = {
   }
   "turn/end": {
     data: { turn: number; reason: TurnEndReason }
+    surfaceOp?: never
+  }
+  "turn/undo": {
+    data: { turn: number; restoredFiles: string[] }
     surfaceOp?: never
   }
   "step/start": {
@@ -501,6 +519,11 @@ export class Session {
     return this.log.slice()
   }
 
+  /** 返回排除已撤销 turn 后的生效事件列表。 */
+  activeEntries(): LogEntry[] {
+    return activeLogEntries(this.log)
+  }
+
   /** 返回 surface 已发生替换的次数，用于判断压缩是否真正推进。 */
   surfaceGeneration(): number {
     return this.log.reduce(
@@ -653,13 +676,128 @@ export class Session {
     return lastTurn
   }
 
-  /** 返回最近一次 turn 的结束原因。 */
+  /** 返回最近一次生效 turn 的结束原因（忽略已撤销的 turn）。 */
   lastTurnEndReason(): TurnEndReason | undefined {
-    for (let index = this.log.length - 1; index >= 0; index -= 1) {
-      const entry = this.log[index]
+    const active = activeLogEntries(this.log)
+    for (let index = active.length - 1; index >= 0; index -= 1) {
+      const entry = active[index]
       if (entry?.type === "turn/end") return entry.data.reason
     }
     return undefined
+  }
+
+  /** 检查当前会话最近一轮 turn 是否支持撤销。 */
+  inspectUndoableTurn(): UndoTurnInspection {
+    if (
+      this.compactionRunning ||
+      activeCompactionId(this.log) !== undefined ||
+      this.interruptedActivity() !== undefined
+    ) {
+      return { canUndo: false, reason: "running" }
+    }
+
+    const undone = undoneTurnNumbers(this.log)
+    let endIndex = -1
+    let targetTurn = -1
+    for (let i = this.log.length - 1; i >= 0; i -= 1) {
+      const entry = this.log[i]
+      if (entry?.type === "turn/end" && !undone.has(entry.data.turn)) {
+        endIndex = i
+        targetTurn = entry.data.turn
+        break
+      }
+    }
+
+    if (endIndex < 0) {
+      const hasCompaction = activeLogEntries(this.log).some(
+        (entry) => entry.type === "compaction/summary",
+      )
+      return { canUndo: false, reason: hasCompaction ? "compacted" : "empty" }
+    }
+
+    let startIndex = -1
+    for (let i = endIndex - 1; i >= 0; i -= 1) {
+      const entry = this.log[i]
+      if (entry?.type === "turn/start" && entry.data.turn === targetTurn) {
+        startIndex = i
+        break
+      }
+    }
+    if (startIndex < 0) {
+      return { canUndo: false, reason: "empty" }
+    }
+
+    // 若该轮结束后又发生了未撤销的 surface 变更（如手动 /compact），不能越过摘要边界撤销。
+    let postTurn: number | undefined
+    for (let i = endIndex + 1; i < this.log.length; i += 1) {
+      const entry = this.log[i]
+      if (!entry || entry.type === "turn/undo") continue
+      if (entry.type === "turn/start") {
+        postTurn = entry.data.turn
+        continue
+      }
+      if (entry.type === "turn/end") {
+        if (postTurn === entry.data.turn) postTurn = undefined
+        continue
+      }
+      if (postTurn !== undefined && undone.has(postTurn)) continue
+      if (entry.surfaceOp !== undefined) {
+        return { canUndo: false, reason: "compacted" }
+      }
+    }
+
+    let userPrompt: string | undefined
+    const mutatingCallIds = new Set<string>()
+    let hadExternalMutations = false
+    for (let i = startIndex; i <= endIndex; i += 1) {
+      const entry = this.log[i]
+      if (!entry) continue
+      if (
+        userPrompt === undefined &&
+        entry.type === "user/message" &&
+        entry.surfaceOp === "append"
+      ) {
+        userPrompt = entry.data.text
+      } else if (
+        entry.type === "tool/call" &&
+        (entry.data.name === "write" ||
+          entry.data.name === "edit" ||
+          entry.data.name === "delegate")
+      ) {
+        mutatingCallIds.add(entry.data.id)
+      } else if (
+        entry.type === "tool/result" &&
+        !entry.data.isError &&
+        mutatingCallIds.has(entry.data.toolCallId)
+      ) {
+        hadExternalMutations = true
+      }
+    }
+
+    return {
+      canUndo: true,
+      turn: targetTurn,
+      ...(userPrompt !== undefined ? { userPrompt } : {}),
+      hadExternalMutations,
+    }
+  }
+
+  /** 追加一条不可变的 turn/undo 事件，使指定 turn 从可见历史投影中隐藏。 */
+  async recordUndo(
+    turn: number,
+    restoredFiles: readonly string[] = [],
+  ): Promise<LogEntry> {
+    const check = this.inspectUndoableTurn()
+    if (!check.canUndo || check.turn !== turn) {
+      throw new Error(`Turn ${turn} cannot be undone`)
+    }
+    return this.append({
+      type: "turn/undo",
+      data: {
+        turn,
+        restoredFiles: [...restoredFiles],
+      },
+    })
   }
 }
 
@@ -830,6 +968,7 @@ const eventDataRules: Record<keyof SessionEventMap, (data: unknown) => boolean> 
   },
   "turn/start": isTurnBoundary,
   "turn/end": isTurnEnd,
+  "turn/undo": isTurnUndo,
   "step/start": isStepBoundary,
   "step/end": isStepBoundary,
   "subagent/catalog": isSubagentCatalog,
@@ -997,4 +1136,13 @@ function isTurnEnd(data: unknown): boolean {
   if (reason.kind === "max-tokens") return true
   if (reason.kind === "aborted") return typeof reason.reason === "string"
   return reason.kind === "error" && typeof reason.error === "string"
+}
+
+function isTurnUndo(data: unknown): boolean {
+  if (!isTurnBoundary(data)) return false
+  const undo = data as { restoredFiles?: unknown }
+  return (
+    Array.isArray(undo.restoredFiles) &&
+    undo.restoredFiles.every((item) => typeof item === "string")
+  )
 }

@@ -8,7 +8,7 @@ import {
 import type { LogEntry } from "./session.js"
 import type { RequestEnvelope, TokenMeter } from "./token-meter.js"
 
-export type CompactionTrigger = "pressure" | "context-overflow"
+export type CompactionTrigger = "pressure" | "context-overflow" | "manual"
 
 export type CompactionPolicy = Readonly<{
   contextWindow: number
@@ -45,6 +45,31 @@ export function planCompaction(
   const messages = surface.map((entry) => entry.data)
   const pressure = meter.measure(messages, envelope)
   const threshold = Math.floor(policy.contextWindow * policy.thresholdRatio)
+
+  if (trigger === "manual") {
+    // 若当前整个可见历史已经是单条压缩摘要且无新对话，无需重复压缩。
+    const sole = surface.length === 1 ? surface[0]?.data : undefined
+    if (
+      sole?.role === "user" &&
+      sole.text.startsWith("<compacted-summary>\n") &&
+      sole.text.endsWith("\n</compacted-summary>")
+    ) {
+      return null
+    }
+    const shadowedSeqs = surface.map((entry) => entry.seq)
+    const first = shadowedSeqs[0]
+    const last = shadowedSeqs.at(-1)
+    if (first === undefined || last === undefined) return null
+    return {
+      trigger,
+      pressure,
+      threshold,
+      shadowedRange: { start: first, end: last },
+      shadowedSeqs,
+      retainedSeqs: [],
+    }
+  }
+
   if (trigger === "pressure" && pressure < threshold) return null
 
   const retainTokens = Math.floor(policy.contextWindow * policy.retainRatio)

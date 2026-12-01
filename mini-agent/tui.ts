@@ -56,6 +56,7 @@ export class TuiPlugin extends Service {
 
   private running?: Promise<void>
   private interactive = false
+  private compactAbort?: AbortController
   private runOverlay?: <T>(fn: (signal: AbortSignal) => Promise<T>) => Promise<T>
   private readonly approvalQueue: PendingApprovalItem[] = []
   private readonly state = new TuiState()
@@ -326,6 +327,10 @@ export class TuiPlugin extends Service {
           if (this.state.running) this.ctx.agent.cancel("approval cancelled")
           return
         }
+        if (this.compactAbort) {
+          this.compactAbort.abort("user stopped")
+          return
+        }
         if (this.state.running) {
           this.ctx.agent.cancel("user stopped")
           return
@@ -559,7 +564,7 @@ export class TuiPlugin extends Service {
   }
 
   private syncState(messages = this.currentMessages()): void {
-    this.state.sync(messages, this.ctx.agent.session.entries())
+    this.state.sync(messages, this.ctx.agent.session.activeEntries())
     this.refreshContextUsage(messages)
   }
 
@@ -725,7 +730,7 @@ export class TuiPlugin extends Service {
       }
       const jobs = this.ctx.jobs.list(session.sessionId)
       const activeJobs = jobs.filter((j) => j.status === "running" || j.status === "stopping").length
-      const subagentCount = session.entries().filter((e) => e.type === "subagent/catalog").length
+      const subagentCount = session.activeEntries().filter((e) => e.type === "subagent/catalog").length
       const logPath = session.filePath ?? "(in-memory)"
       const ctxUsage = this.ctx.agent.contextUsage()
       const ctxPrefix = ctxUsage.baselineKind === "estimated" ? "~" : ""
@@ -782,6 +787,21 @@ export class TuiPlugin extends Service {
       return
     }
 
+    if (name === "/clear") {
+      await this.handleClearCommand()
+      return
+    }
+
+    if (name === "/compact") {
+      await this.handleCompactCommand(arg)
+      return
+    }
+
+    if (name === "/undo") {
+      await this.handleUndoCommand()
+      return
+    }
+
     if (name === "/provider") {
       await this.handleProviderCommand(arg)
       return
@@ -832,7 +852,7 @@ export class TuiPlugin extends Service {
     }
 
     if (name === "/subagents") {
-      const entries = this.ctx.agent.session.entries()
+      const entries = this.ctx.agent.session.activeEntries()
       const settled = new Map<string, string>()
       for (const entry of entries) {
         if (entry.type === "subagent/settled") {
@@ -1181,6 +1201,134 @@ export class TuiPlugin extends Service {
     const { rule: saved } = addPermissionRule(action as "allow" | "ask" | "deny", rule)
     this.state.setNotice(`Saved L0 ${action} rule: ${saved}`)
     this.renderer.render(this.state)
+  }
+
+  private async handleClearCommand(): Promise<void> {
+    if (this.hasActiveJobs()) {
+      this.state.setNotice("Cannot clear session while background jobs are running.")
+      this.renderer.render(this.state)
+      return
+    }
+    const cwd = this.ctx.agent.session.cwd ?? process.cwd()
+    const workspace = this.ctx.workspaceRegistry.create(cwd)
+    const session = this.ctx.sessions.create({ cwd: workspace.path })
+    this.ctx.sessions.select(session.sessionId)
+    this.syncSessionModel(false)
+    await syncSystemPromptSections(this.ctx)
+    this.state.resetSession()
+    this.syncState()
+    this.state.setNotice(`Started a fresh session in ${workspace.path}`)
+    this.renderer.render(this.state)
+  }
+
+  private async handleCompactCommand(arg: string): Promise<void> {
+    const active = this.ctx.providers.getProvider(this.ctx.providers.activeProvider)
+    if (!active.hasApiKey) {
+      this.state.setNotice(
+        `Provider "${active.id}" has no API key configured.\nRun /provider first to select a provider and enter your API key.`,
+      )
+      this.renderer.render(this.state)
+      return
+    }
+
+    const abort = new AbortController()
+    this.compactAbort = abort
+    this.state.running = true
+    this.state.setNotice(
+      arg
+        ? `Compacting conversation context (focus: ${arg})...`
+        : "Compacting conversation context...",
+    )
+    this.renderer.render(this.state)
+
+    try {
+      const outcome = await this.ctx.agent.compactNow({
+        ...(arg ? { focus: arg } : {}),
+        signal: abort.signal,
+      })
+      this.state.running = false
+      this.syncState()
+      if (!outcome.compacted) {
+        if (outcome.reason === "empty") {
+          this.state.setNotice("Nothing to compact: session has no messages yet.")
+        } else if (outcome.reason === "already-compacted") {
+          this.state.setNotice("Context is already compacted with no new messages.")
+        } else {
+          this.state.setNotice("Cannot compact while tool calls are still pending.")
+        }
+      } else {
+        this.state.setNotice(
+          `Compacted ${outcome.beforeMessages} message(s) into summary (~${outcome.beforeTokens} -> ~${outcome.afterTokens} tokens).`,
+        )
+      }
+    } catch (error) {
+      this.state.running = false
+      this.syncState()
+      this.state.setNotice(
+        abort.signal.aborted
+          ? "Compaction cancelled."
+          : `Compaction failed: ${String(error)}`,
+      )
+    } finally {
+      if (this.compactAbort === abort) {
+        this.compactAbort = undefined
+      }
+      this.renderer.render(this.state)
+    }
+  }
+
+  private async handleUndoCommand(): Promise<void> {
+    try {
+      const outcome = await this.ctx.agent.undoLastTurn()
+      if (!outcome.undone) {
+        if (outcome.reason === "empty") {
+          this.state.setNotice("Nothing to undo in this session.")
+        } else if (outcome.reason === "running") {
+          this.state.setNotice("Cannot undo while a turn or compaction is running.")
+        } else if (outcome.reason === "compacted") {
+          this.state.setNotice("Cannot undo past a compacted summary.")
+        } else {
+          this.state.setNotice(
+            `Cannot undo turn #${outcome.turn ?? "?"}: file snapshots from an earlier process run are unavailable.`,
+          )
+        }
+        this.renderer.render(this.state)
+        return
+      }
+
+      this.state.applyUndo(this.ctx.agent.session.lastTurnEndReason())
+      this.syncState()
+      const validCallIds = new Set(this.toolCalls().map((call) => call.id))
+      for (const id of [...this.state.expandedTools]) {
+        if (!id.startsWith("thinking:") && !validCallIds.has(id)) {
+          this.state.expandedTools.delete(id)
+        }
+      }
+      for (const id of [...this.state.subagentTraces.keys()]) {
+        if (!validCallIds.has(id)) this.state.subagentTraces.delete(id)
+      }
+
+      const rawPrompt = outcome.userPrompt?.replace(/\s+/g, " ").trim() ?? ""
+      const preview = rawPrompt
+        ? ` ("${rawPrompt.length > 48 ? `${rawPrompt.slice(0, 48)}...` : rawPrompt}")`
+        : ""
+      const lines = [`Undid turn #${outcome.turn}${preview}`]
+      if (outcome.restoredFiles.length > 0) {
+        lines.push(`Reverted ${outcome.restoredFiles.length} file(s): ${outcome.restoredFiles.join(", ")}`)
+      } else {
+        lines.push("No workspace files were modified in that turn.")
+      }
+      if (outcome.untrackedBashCount > 0) {
+        lines.push(
+          `Note: ${outcome.untrackedBashCount} bash/job command(s) ran in that turn; shell side effects are not reverted.`,
+        )
+      }
+      this.state.setNotice(lines.join("\n"))
+      this.renderer.render(this.state)
+    } catch (error) {
+      this.state.setNotice(`Undo failed: ${String(error)}`)
+      this.renderer.render(this.state)
+    }
   }
 
   private async handleResumeCommand(): Promise<void> {
