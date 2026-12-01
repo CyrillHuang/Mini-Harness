@@ -2,70 +2,81 @@ import { readFile } from "node:fs/promises"
 import { resolve } from "node:path"
 import { writeFileAtomic } from "../core/fs-atomic.js"
 import type { Tool } from "../types.js"
+import {
+  applyEditsToText,
+  buildUnifiedDiff,
+  formatFileMutationResult,
+  parseEditOperations,
+} from "./diff.js"
+import type { FileStateTracker } from "./file-tracker.js"
 
-export function createEditTool(): Tool {
+export function createEditTool(tracker?: FileStateTracker): Tool {
   return {
     schema: {
       type: "function",
       function: {
         name: "edit",
-        description: "Replace exact text in a UTF-8 file. Set replaceAll=true to replace all occurrences.",
+        description:
+          "Replace exact text in an existing UTF-8 file (must read file first). " +
+          "Pass { path, oldText, newText } for a single change or { path, edits: [{ oldText, newText }] } for multiple surgical changes.",
         parameters: {
           type: "object",
           properties: {
             path: { type: "string", description: "File path" },
-            oldText: { type: "string", description: "Exact non-empty text to replace" },
-            newText: { type: "string", description: "Replacement text" },
+            oldText: { type: "string", description: "Exact non-empty text to replace (single-edit mode)" },
+            newText: { type: "string", description: "Replacement text (single-edit mode)" },
             replaceAll: { type: "boolean", description: "Replace all matches instead of requiring a single match" },
+            edits: {
+              type: "array",
+              description: "Ordered list of { oldText, newText, replaceAll? } operations applied atomically",
+              items: {
+                type: "object",
+                properties: {
+                  oldText: { type: "string" },
+                  newText: { type: "string" },
+                  replaceAll: { type: "boolean" },
+                },
+                required: ["oldText", "newText"],
+                additionalProperties: false,
+              },
+            },
           },
-          required: ["path", "oldText", "newText"],
+          required: ["path"],
           additionalProperties: false,
         },
       },
     },
     async execute(args, signal, cwd) {
-      const { path, oldText, newText, replaceAll } = args as {
-        path: string
-        oldText: string
-        newText: string
-        replaceAll?: boolean
-      }
+      const parsedOps = parseEditOperations((args ?? {}) as Record<string, unknown>)
+      if (!parsedOps.ok) throw new Error(parsedOps.error)
+
+      const { path } = args as { path: string }
       signal?.throwIfAborted()
 
-      if (oldText.length === 0) {
-        throw new Error("edit oldText must not be empty")
-      }
-      if (oldText === newText) {
-        throw new Error("edit oldText and newText are identical")
-      }
-
       const filePath = resolve(cwd ?? process.cwd(), path)
-      const content = await readFile(filePath, "utf8")
-      const occurrences = countOccurrences(content, oldText)
-      if (occurrences === 0) {
-        throw new Error("edit found 0 matches for oldText")
-      }
-      if (!replaceAll && occurrences !== 1) {
-        throw new Error(`edit expected exactly one match, found ${occurrences} (set replaceAll=true to replace all)`)
+      let content: string
+      try {
+        content = await readFile(filePath, "utf8")
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          throw new Error(`File not found: ${path}`)
+        }
+        throw error
       }
 
-      // 使用回调 () => newText 防止 $& / $$ / $' 等替换模式破坏代码内容。
-      const updated = replaceAll
-        ? content.replaceAll(oldText, () => newText)
-        : content.replace(oldText, () => newText)
-      await writeFileAtomic(filePath, updated)
-      return replaceAll ? `ok (${occurrences} replacements)` : "ok"
+      if (tracker) {
+        const guardError = tracker.validateBeforeModify(filePath, path, content)
+        if (guardError) throw new Error(guardError)
+      }
+
+      const applied = applyEditsToText(content, parsedOps.operations)
+      if (!applied.ok) throw new Error(applied.error)
+
+      await writeFileAtomic(filePath, applied.updated)
+      tracker?.recordContent(filePath, applied.updated)
+
+      const diff = buildUnifiedDiff(path, content, applied.updated)
+      return formatFileMutationResult("Edited", path, diff)
     },
-  }
-}
-
-function countOccurrences(haystack: string, needle: string): number {
-  let count = 0
-  let position = 0
-  while (true) {
-    const found = haystack.indexOf(needle, position)
-    if (found < 0) return count
-    count += 1
-    position = found + needle.length
   }
 }

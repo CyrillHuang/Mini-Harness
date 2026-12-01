@@ -78,6 +78,47 @@ try {
     throw new Error(`unexpected anchored measurement: ${JSON.stringify(measured)}`)
   }
 
+  // 2b. Intra-turn reasoning_content retirement:
+  //     During a tool loop (ending in role="tool"), massive reasoning is on the wire (e.g. 55,981 tokens);
+  //     once the turn finishes (ending in final assistant reply) or next user turn starts, retired reasoning
+  //     must be deducted so idle status bar and next-turn compaction pressure are not inflated!
+  const bigReasoning = "思考SVG动画轨迹与几何坐标变换 ".repeat(8_000) // ~136k chars (~42k tokens)
+  const bigWriteArgs = JSON.stringify({ path: "anim.html", content: "<svg></svg>\n".repeat(2_500) }) // ~30k chars
+  const inFlightStep3 = [
+    { role: "user" as const, text: "Draw SVG animation" },
+    {
+      role: "assistant" as const,
+      text: "",
+      reasoning: bigReasoning,
+      toolCalls: [{ id: "tc-svg", name: "write", arguments: bigWriteArgs }],
+    },
+    { role: "tool" as const, toolCallId: "tc-svg", text: "Created anim.html (+2500 -0)", isError: false },
+  ]
+  meter.recordUsage({ envelope: env, messages: inFlightStep3, inputTokens: 55_981 })
+  // Mid-turn (still ending in tool): reflects full 55,981 wire usage
+  const midTurnMeasured = meter.measureDetails(inFlightStep3, env)
+  if (midTurnMeasured.totalTokens !== 55_981) {
+    throw new Error(`mid-turn measurement should stay 55981, got ${midTurnMeasured.totalTokens}`)
+  }
+  // Turn completed (final assistant appended): retired reasoning is stripped immediately!
+  const completedTurn = [
+    ...inFlightStep3,
+    { role: "assistant" as const, text: "Created anim.html.", reasoning: "brief wrap-up" },
+  ]
+  const idleMeasured = meter.measureDetails(completedTurn, env)
+  if (idleMeasured.totalTokens > 15_000 || idleMeasured.totalTokens < 3_000) {
+    throw new Error(`expected idle context tokens to drop sharply after retiring reasoning, got ${idleMeasured.totalTokens}`)
+  }
+  // Start of Turn 2 (new user message appended): also excludes Turn 1 reasoning (no false compaction!)
+  const nextTurnStart = [
+    ...completedTurn,
+    { role: "user" as const, text: "hi" },
+  ]
+  const turn2Measured = meter.measureDetails(nextTurnStart, env)
+  if (turn2Measured.totalTokens > 20_000) {
+    throw new Error(`Turn 2 start still inflated by retired Turn 1 reasoning: ${turn2Measured.totalTokens}`)
+  }
+
   // 3. AGENTS.md injected via System Prompt across sessions without fake user/message
   //    AND max-tokens strips partial toolCalls so session stays valid
   await writeFile(join(wsDir, "AGENTS.md"), "Always answer in concise bullet points.", "utf8")

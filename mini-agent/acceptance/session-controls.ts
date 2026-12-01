@@ -86,6 +86,11 @@ try {
       finishReason: "tool_calls",
       toolCalls: [
         {
+          id: "call-read-1",
+          name: "read",
+          arguments: JSON.stringify({ path: "existing.ts" }),
+        },
+        {
           id: "call-edit-1",
           name: "edit",
           arguments: JSON.stringify({
@@ -183,6 +188,11 @@ try {
       text: "",
       finishReason: "tool_calls",
       toolCalls: [
+        {
+          id: "child-read-1",
+          name: "read",
+          arguments: JSON.stringify({ path: "existing.ts" }),
+        },
         {
           id: "child-edit-1",
           name: "edit",

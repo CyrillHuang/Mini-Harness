@@ -19,6 +19,11 @@ export type TokenMeasurement = Readonly<{
   baselineKind: "estimated" | "usage"
 }>
 
+export type TokenMeasureOptions = Readonly<{
+  /** 是否计入当前未结束轮次中最后一条 user 之后的 reasoning_content。 */
+  includeActiveReasoning?: boolean
+}>
+
 export type TokenMeter = {
   estimate(message: Message): number
   measure(messages: readonly Message[], envelope?: RequestEnvelope): number
@@ -28,6 +33,7 @@ export type UsageAnchoredTokenMeter = TokenMeter & {
   measureDetails(
     messages: readonly Message[],
     envelope?: RequestEnvelope,
+    options?: TokenMeasureOptions,
   ): TokenMeasurement
   recordUsage(sample: ProviderUsageSample): boolean
   reset(): void
@@ -59,7 +65,7 @@ export function createTokenMeter(
   }
 }
 
-/** 用供应商真实 inputTokens 校准估算基线，并继续跟踪后续 surface 变化。 */
+/** 用供应商真实 inputTokens 校准估算基线，并感知同轮保留、跨轮剥离的 reasoning_content。 */
 export function createUsageAnchoredTokenMeter(
   charsPerToken = 4,
   blockOverhead = 4,
@@ -68,30 +74,71 @@ export function createUsageAnchoredTokenMeter(
   const base = createTokenMeter(charsPerToken, blockOverhead, roleOverhead)
   let anchor: {
     envelope: RequestEnvelope
-    estimatedTokens: number
+    permEstimatedTokens: number
+    fullEstimatedTokens: number
     providerTokens: number
   } | undefined
 
-  const estimateRequest = (
+  const estimateWireRequest = (
     messages: readonly Message[],
-    envelope?: RequestEnvelope,
-  ): number => base.measure(messages, envelope)
+    envelope: RequestEnvelope | undefined,
+    includeActiveReasoning: boolean,
+  ): number => {
+    const permanent = base.measure(messages, envelope)
+    if (!includeActiveReasoning) return permanent
+    const lastUserIdx = lastUserMessageIndex(messages)
+    let reasoningTokens = 0
+    for (let i = lastUserIdx + 1; i < messages.length; i += 1) {
+      const msg = messages[i]
+      if (msg?.role === "assistant" && msg.reasoning) {
+        reasoningTokens += estimateTextTokens(msg.reasoning, charsPerToken)
+      }
+    }
+    return permanent + reasoningTokens
+  }
 
   return {
     estimate: base.estimate,
     measure(messages, envelope) {
       return this.measureDetails(messages, envelope).totalTokens
     },
-    measureDetails(messages, envelope) {
-      const estimatedTokens = estimateRequest(messages, envelope)
+    measureDetails(messages, envelope, options) {
+      // 同轮工具循环未结束时（末尾为 tool 结果），下一步请求仍需带回本轮 reasoning_content；
+      // 一旦本轮结束或进入新一轮 user 提问，历史 reasoning_content 均不再发送。
+      const includeReasoning =
+        options?.includeActiveReasoning ?? (messages.at(-1)?.role === "tool")
+      const estimatedTokens = estimateWireRequest(
+        messages,
+        envelope,
+        includeReasoning,
+      )
       if (!anchor || !envelope || !sameEnvelope(anchor.envelope, envelope)) {
         return { totalTokens: estimatedTokens, baselineKind: "estimated" }
       }
 
+      if (includeReasoning) {
+        return {
+          totalTokens: Math.max(
+            0,
+            anchor.providerTokens + estimatedTokens - anchor.fullEstimatedTokens,
+          ),
+          baselineKind: "usage",
+        }
+      }
+
+      const permanentProviderBaseline =
+        anchor.fullEstimatedTokens > 0 &&
+        anchor.fullEstimatedTokens !== anchor.permEstimatedTokens
+          ? Math.round(
+              anchor.providerTokens *
+                (anchor.permEstimatedTokens / anchor.fullEstimatedTokens),
+            )
+          : anchor.providerTokens
+
       return {
         totalTokens: Math.max(
           0,
-          anchor.providerTokens + estimatedTokens - anchor.estimatedTokens,
+          permanentProviderBaseline + estimatedTokens - anchor.permEstimatedTokens,
         ),
         baselineKind: "usage",
       }
@@ -101,10 +148,20 @@ export function createUsageAnchoredTokenMeter(
         return false
       }
 
-      const estimatedTokens = estimateRequest(sample.messages, sample.envelope)
+      const permEstimatedTokens = estimateWireRequest(
+        sample.messages,
+        sample.envelope,
+        false,
+      )
+      const fullEstimatedTokens = estimateWireRequest(
+        sample.messages,
+        sample.envelope,
+        true,
+      )
       anchor = {
         envelope: { ...sample.envelope },
-        estimatedTokens,
+        permEstimatedTokens,
+        fullEstimatedTokens,
         providerTokens: sample.inputTokens,
       }
       return true
@@ -113,6 +170,13 @@ export function createUsageAnchoredTokenMeter(
       anchor = undefined
     },
   }
+}
+
+function lastUserMessageIndex(messages: readonly Message[]): number {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === "user") return i
+  }
+  return -1
 }
 
 function messageContent(message: Message): string {

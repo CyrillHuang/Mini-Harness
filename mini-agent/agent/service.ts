@@ -402,8 +402,10 @@ export class AgentPlugin extends Service {
     const baseMessages = session ? session.messages() : []
     const messages = overrideMessages ?? baseMessages
 
+    const includeActiveReasoning =
+      this.phase.kind === "running" && messages.at(-1)?.role === "tool"
     const measured = this.usageMeter
-      ? this.usageMeter.measureDetails(messages, envelope)
+      ? this.usageMeter.measureDetails(messages, envelope, { includeActiveReasoning })
       : {
           totalTokens: this.tokenMeter.measure(messages, envelope),
           baselineKind: "estimated" as const,

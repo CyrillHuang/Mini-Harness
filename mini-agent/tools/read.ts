@@ -1,18 +1,19 @@
 import { open, stat } from "node:fs/promises"
 import { resolve } from "node:path"
 import type { Tool } from "../types.js"
+import type { FileStateTracker } from "./file-tracker.js"
 
 const DEFAULT_LIMIT = 500
 const MAX_READ_BYTES = 64 * 1024
 const BINARY_SAMPLE_BYTES = 8 * 1024
 
-export function createReadTool(): Tool {
+export function createReadTool(tracker?: FileStateTracker): Tool {
   return {
     schema: {
       type: "function",
       function: {
         name: "read",
-        description: "Read a UTF-8 text file with optional 1-based line offset and line limit.",
+        description: "Read a UTF-8 text file with 1-based line numbers, optional line offset, and line limit.",
         parameters: {
           type: "object",
           properties: {
@@ -63,6 +64,12 @@ export function createReadTool(): Tool {
 
         signal?.throwIfAborted()
         const raw = await handle.readFile({ encoding: "utf8" })
+        tracker?.recordContent(filePath, raw)
+
+        if (info.size === 0) {
+          return "(empty file)"
+        }
+
         const lines = raw.split(/\r?\n/)
         const startIdx = startLine - 1
         if (startIdx >= lines.length) {
@@ -85,7 +92,10 @@ export function createReadTool(): Tool {
         }
 
         const shownEnd = startLine + selected.length - 1
-        const body = selected.join("\n")
+        const lineNoWidth = Math.max(1, String(shownEnd).length)
+        const body = selected
+          .map((line, index) => `${String(startLine + index).padStart(lineNoWidth, " ")} | ${line}`)
+          .join("\n")
         if (truncatedByBytes || endIdx < lines.length || startLine > 1) {
           const suffix = truncatedByBytes
             ? ` (truncated at ${MAX_READ_BYTES} bytes)`

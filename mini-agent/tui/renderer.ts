@@ -1,12 +1,20 @@
 import type { ContextUsageSnapshot } from "../agent/service.js"
 import type { SubagentTraceSnapshot } from "../subagents/types.js"
 import { suggestAllowRule } from "../tools/permission-rules.js"
+import {
+  isUnifiedDiffResult,
+  parseDiffStatsFromResult,
+  renderInlineDiff,
+} from "./diff-view.js"
 import { thinkingToggleId, type TuiState } from "./state.js"
 import { displayWidth, fitDisplayWidth, layoutInputLines, wrapLine, writeFrame } from "./terminal.js"
 import type { TuiTheme } from "./theme.js"
 import type { Message, ToolCall, ToolResult } from "../types.js"
 
+const COLLAPSED_DIFF_PREVIEW_LINES = 8
+const APPROVAL_DIFF_PREVIEW_LINES = 10
 const SUBAGENT_RESULT_PREVIEW_LINES = 4
+const SUBAGENT_DIFF_PREVIEW_LINES = 10
 const SUBAGENT_ERROR_PREVIEW_LINES = 8
 const LIVE_THINKING_TAIL_LINES = 12
 
@@ -21,6 +29,7 @@ export class TuiRenderer {
     reason: TuiState["reason"]
     notice: string | undefined
     approval: TuiState["approval"]
+    approvalPreviewDiff: string | undefined
     approvalQueueSize: number
     approvalInput: string
     approvalDecisions: string
@@ -146,6 +155,7 @@ export class TuiRenderer {
       && cached.reason === state.reason
       && cached.notice === state.notice
       && cached.approval === state.approval
+      && cached.approvalPreviewDiff === state.approval?.previewDiff
       && cached.approvalQueueSize === state.approvalQueueSize
       && cached.approvalInput === state.approvalInput
       && cached.approvalDecisions === approvalDecisions
@@ -167,6 +177,7 @@ export class TuiRenderer {
       reason: state.reason,
       notice: state.notice,
       approval: state.approval,
+      approvalPreviewDiff: state.approval?.previewDiff,
       approvalQueueSize: state.approvalQueueSize,
       approvalInput: state.approvalInput,
       approvalDecisions,
@@ -259,17 +270,33 @@ export class TuiRenderer {
           }
 
           const marker = (expanded ? "v" : ">") + " tool: " + call.name
-          const toolLine = marker + " [" + status + "]"
+          const maxDetailWidth = Math.max(
+            0,
+            this.columns() - displayWidth(marker) - status.length - 5,
+          )
+          const headerDetail = buildToolHeaderDetail(call, result, maxDetailWidth)
+          const toolLine = marker
+            + (headerDetail.plain ? " " + headerDetail.plain : "")
+            + " [" + status + "]"
+          const paintedDetail = headerDetail.plain
+            ? " " + this.paintToolHeaderDetail(headerDetail)
+            : ""
           if (focused) {
             const width = this.columns()
             const padding = Math.max(0, width - displayWidth(toolLine))
             const selectedLine = this.theme.tool(marker)
+              + paintedDetail
               + " "
               + this.theme.muted("[" + status + "]")
               + " ".repeat(padding)
             assistantBlock.push(this.theme.selected(selectedLine))
           } else {
-            assistantBlock.push(this.theme.tool(marker) + " " + this.theme.muted("[" + status + "]"))
+            assistantBlock.push(
+              this.theme.tool(marker)
+              + paintedDetail
+              + " "
+              + this.theme.muted("[" + status + "]"),
+            )
           }
           if (outcome && outcome !== "allowed-once") {
             const paint = outcome === "rejected" || outcome === "cancelled"
@@ -277,7 +304,25 @@ export class TuiRenderer {
               : this.theme.error
             assistantBlock.push(...this.wrapBlock("Approval " + outcome).map(paint))
           }
-          if (expanded) {
+          const hasFileDiff =
+            (call.name === "edit" || call.name === "write") &&
+            result !== undefined &&
+            !result.isError &&
+            isUnifiedDiffResult(result.text)
+          if (hasFileDiff && result) {
+            assistantBlock.push(
+              ...renderInlineDiff(result.text, this.theme, {
+                columns: this.columns(),
+                indent: "  ",
+                ...(expanded
+                  ? {}
+                  : {
+                      maxLines: COLLAPSED_DIFF_PREVIEW_LINES,
+                      expandHint: "Ctrl+E to expand",
+                    }),
+              }),
+            )
+          } else if (expanded) {
             assistantBlock.push(...this.wrapBlock(call.arguments))
             if (result) {
               const paint = result.isError ? this.theme.error : this.theme.result
@@ -336,7 +381,21 @@ export class TuiRenderer {
         this.theme.warning(`Approval required${queueHint}: ${origin}${state.approval.toolName}`),
         ...this.wrapBlock(state.approval.reason).map(this.theme.muted),
       ]
-      if (state.approval.arguments) {
+      if (state.approval.previewDiff) {
+        const approvalExpanded = state.expandedTools.has(state.approval.callId)
+        approvalBlock.push(
+          ...renderInlineDiff(state.approval.previewDiff, this.theme, {
+            columns: this.columns(),
+            indent: "  ",
+            ...(approvalExpanded
+              ? {}
+              : {
+                  maxLines: APPROVAL_DIFF_PREVIEW_LINES,
+                  expandHint: "Ctrl+E to expand",
+                }),
+          }),
+        )
+      } else if (state.approval.arguments) {
         approvalBlock.push(...this.wrapBlock(state.approval.arguments.slice(0, 400)))
       }
       const suggested = suggestAllowRule(state.approval.toolName, state.approval.arguments)
@@ -449,16 +508,25 @@ export class TuiRenderer {
         pushNested(header, this.theme.tool)
 
         if (subResult) {
+          const isDiff = !subResult.isError && isUnifiedDiffResult(subResult.text)
           const maxLines = subResult.isError
             ? SUBAGENT_ERROR_PREVIEW_LINES
-            : SUBAGENT_RESULT_PREVIEW_LINES
+            : isDiff
+              ? SUBAGENT_DIFF_PREVIEW_LINES
+              : SUBAGENT_RESULT_PREVIEW_LINES
           const { text: preview, omittedLines } = truncatePreviewLines(subResult.text, maxLines)
           if (preview) {
-            pushNested(
-              preview,
-              subResult.isError ? this.theme.error : this.theme.result,
-              "  ",
-            )
+            if (isDiff) {
+              for (const diffLine of preview.split(/\r?\n/)) {
+                pushNested(diffLine, this.diffLinePainter(diffLine), "  ")
+              }
+            } else {
+              pushNested(
+                preview,
+                subResult.isError ? this.theme.error : this.theme.result,
+                "  ",
+              )
+            }
           }
           if (omittedLines > 0) {
             pushNested(`… (+${omittedLines} more lines)`, this.theme.muted, "  ")
@@ -503,6 +571,74 @@ export class TuiRenderer {
     const width = Math.max(1, this.columns())
     return text.split(/\r?\n/).flatMap((line) => wrapLine(line, width))
   }
+
+  private paintToolHeaderDetail(detail: ToolHeaderDetail): string {
+    if (!detail.stats) {
+      return this.theme.muted(detail.plain)
+    }
+    const pathPart = detail.path ? this.theme.muted(detail.path) + " " : ""
+    const statsPart = this.theme.muted("(")
+      + this.theme.success(`+${detail.stats.added}`)
+      + " "
+      + this.theme.error(`-${detail.stats.removed}`)
+      + this.theme.muted(")")
+    return pathPart + statsPart
+  }
+
+  private diffLinePainter(rawLine: string): (text: string) => string {
+    if (rawLine.startsWith("@@")) return this.theme.assistant
+    if (rawLine.startsWith("---") || rawLine.startsWith("+++")) return this.theme.muted
+    if (rawLine.startsWith("+")) return this.theme.diffAdd
+    if (rawLine.startsWith("-")) return this.theme.diffRemove
+    if (/^(Created|Updated|Edited) .+ \(\+\d+ -\d+\)$/.test(rawLine)) {
+      return this.theme.muted
+    }
+    return this.theme.result
+  }
+}
+
+type ToolHeaderDetail = {
+  plain: string
+  path?: string
+  stats?: { added: number; removed: number }
+}
+
+function buildToolHeaderDetail(
+  call: ToolCall,
+  result: ToolResult | undefined,
+  maxWidth: number,
+): ToolHeaderDetail {
+  if (maxWidth < 6) return { plain: "" }
+  const hint = summarizeToolArgs(call.name, call.arguments)
+  const stats = (call.name === "edit" || call.name === "write") && result && !result.isError
+    ? parseDiffStatsFromResult(result.text)
+    : undefined
+
+  if (stats) {
+    const statsRaw = `(+${stats.added} -${stats.removed})`
+    if (displayWidth(statsRaw) > maxWidth) return { plain: "" }
+    if (!hint) {
+      return { plain: statsRaw, stats }
+    }
+    const availForPath = maxWidth - displayWidth(statsRaw) - 1
+    if (availForPath < 4) {
+      return { plain: statsRaw, stats }
+    }
+    const trimmedPath = displayWidth(hint) > availForPath
+      ? fitDisplayWidth(hint, Math.max(1, availForPath - 1)).trimEnd() + "…"
+      : hint
+    return {
+      plain: `${trimmedPath} ${statsRaw}`,
+      path: trimmedPath,
+      stats,
+    }
+  }
+
+  if (!hint) return { plain: "" }
+  const trimmed = displayWidth(hint) > maxWidth
+    ? fitDisplayWidth(hint, Math.max(1, maxWidth - 1)).trimEnd() + "…"
+    : hint
+  return { plain: trimmed }
 }
 
 function parseDelegateArgs(raw: string): { name?: string; prompt?: string } {

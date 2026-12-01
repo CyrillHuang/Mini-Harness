@@ -1,0 +1,343 @@
+import "./isolated-home.js"
+import assert from "node:assert/strict"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { Context } from "@deepseek-ai/cordis"
+import { installAgentRuntime } from "../agent/runtime.js"
+import { WorkspaceRegistry } from "../core/workspace.js"
+import { llmPlugin } from "../llm/service.js"
+import type { ApprovalRequest } from "../tools/permission.js"
+import { saveApprovalMode } from "../tools/permission-rules.js"
+import { TuiRenderer } from "../tui/renderer.js"
+import { TuiState } from "../tui/state.js"
+import { createTuiTheme } from "../tui/theme.js"
+import type { AssistantReply } from "../types.js"
+
+const ws = await mkdtemp(join(tmpdir(), "mini-agent-file-diff-"))
+
+try {
+  saveApprovalMode("default")
+
+  const appFile = join(ws, "src-app.ts")
+  await writeFile(
+    appFile,
+    [
+      "export function greet(name: string) {",
+      "  const prefix = 'Hello'",
+      "  return `${prefix}, ${name}!`",
+      "}",
+      "",
+      "export const VERSION = 1",
+      "",
+    ].join("\n"),
+    "utf8",
+  )
+  await writeFile(join(ws, "empty.txt"), "", "utf8")
+
+  const ctx = new Context()
+  await ctx.plugin(WorkspaceRegistry)
+  await ctx.plugin(llmPlugin)
+
+  const scripted: Array<() => Promise<AssistantReply>> = []
+  ctx.llm.registerAdapter("diff-test", {
+    model: "diff-model",
+    async call(): Promise<AssistantReply> {
+      const next = scripted.shift()
+      if (!next) throw new Error("Unexpected LLM call")
+      return next()
+    },
+  })
+
+  const runtime = await installAgentRuntime(ctx, { provider: "diff-test" })
+  const rctx = runtime.context
+
+  let approvalPrompts = 0
+  let lastApprovalRequest: ApprovalRequest | undefined
+  rctx.on("approval/request", async (req) => {
+    approvalPrompts += 1
+    lastApprovalRequest = req
+    return "allowed-once"
+  })
+
+  const session = rctx.sessions.create({ cwd: ws, name: "File Tools Test" })
+  rctx.sessions.select(session.sessionId)
+
+  // 1. Blind edit & blind overwrite of existing file MUST be blocked BEFORE prompting approval
+  const blindEdit = await rctx.toolRegistry.execute(
+    {
+      id: "blind-e1",
+      name: "edit",
+      arguments: JSON.stringify({
+        path: "src-app.ts",
+        oldText: "VERSION = 1",
+        newText: "VERSION = 2",
+      }),
+    },
+    { cwd: ws },
+  )
+  assert.equal(blindEdit.isError, true)
+  assert.ok(blindEdit.text.includes("before reading it"))
+  assert.equal(approvalPrompts, 0, "blind edit must fail before triggering approval popup")
+
+  const blindWrite = await rctx.toolRegistry.execute(
+    {
+      id: "blind-w1",
+      name: "write",
+      arguments: JSON.stringify({
+        path: "src-app.ts",
+        content: "clobbered\n",
+      }),
+    },
+    { cwd: ws },
+  )
+  assert.equal(blindWrite.isError, true)
+  assert.ok(blindWrite.text.includes("before reading it"))
+  assert.equal(approvalPrompts, 0, "blind write to existing file must fail before approval popup")
+
+  // 2. Writing a brand-new file is allowed without prior read and injects previewDiff on ApprovalRequest
+  const createRes = await rctx.toolRegistry.execute(
+    {
+      id: "new-w1",
+      name: "write",
+      arguments: JSON.stringify({
+        path: "created.ts",
+        content: "export const flag = true\nexport const count = 0\n",
+      }),
+    },
+    { cwd: ws },
+  )
+  assert.equal(createRes.isError, false)
+  assert.equal(approvalPrompts, 1)
+  assert.ok(createRes.text.includes("Created created.ts (+2 -0)"))
+  assert.ok(createRes.text.includes("+export const flag = true"))
+  assert.ok(lastApprovalRequest?.previewDiff?.includes("Created created.ts (+2 -0)"))
+
+  // 3. read returns 1-based line numbers (and "(empty file)" for 0-byte files)
+  const emptyRead = await rctx.toolRegistry.execute(
+    { id: "r-empty", name: "read", arguments: JSON.stringify({ path: "empty.txt" }) },
+    { cwd: ws },
+  )
+  assert.equal(emptyRead.isError, false)
+  assert.equal(emptyRead.text, "(empty file)")
+
+  const pagedRead = await rctx.toolRegistry.execute(
+    {
+      id: "r-paged",
+      name: "read",
+      arguments: JSON.stringify({ path: "src-app.ts", offset: 2, limit: 2 }),
+    },
+    { cwd: ws },
+  )
+  assert.equal(pagedRead.isError, false)
+  assert.ok(pagedRead.text.includes("2 |   const prefix = 'Hello'"))
+  assert.ok(pagedRead.text.includes("3 |   return `${prefix}, ${name}!`"))
+
+  // 4. External modification after read (even within same millisecond!) is caught by content hash
+  const beforeExternal = await readFile(appFile, "utf8")
+  await writeFile(appFile, beforeExternal.replace("VERSION = 1", "VERSION = 7"), "utf8")
+
+  const staleEdit = await rctx.toolRegistry.execute(
+    {
+      id: "stale-e1",
+      name: "edit",
+      arguments: JSON.stringify({
+        path: "src-app.ts",
+        oldText: "const prefix = 'Hello'",
+        newText: "const prefix = 'Hi'",
+      }),
+    },
+    { cwd: ws },
+  )
+  assert.equal(staleEdit.isError, true)
+  assert.ok(staleEdit.text.includes("modified externally"))
+  assert.equal(approvalPrompts, 1, "stale edit must not prompt human approval")
+
+  // Re-reading refreshes known file state
+  const reread = await rctx.toolRegistry.execute(
+    { id: "r-fresh", name: "read", arguments: JSON.stringify({ path: "src-app.ts" }) },
+    { cwd: ws },
+  )
+  assert.equal(reread.isError, false)
+  assert.ok(reread.text.includes("6 | export const VERSION = 7"))
+
+  // 5. Multi-edit (edits[]): atomic rollback if one item fails, then clean multi-hunk Unified Diff
+  const failedBatch = await rctx.toolRegistry.execute(
+    {
+      id: "batch-fail",
+      name: "edit",
+      arguments: JSON.stringify({
+        path: "src-app.ts",
+        edits: [
+          { oldText: "const prefix = 'Hello'", newText: "const prefix = 'Hi'" },
+          { oldText: "NON_EXISTENT_LINE", newText: "boom" },
+        ],
+      }),
+    },
+    { cwd: ws },
+  )
+  assert.equal(failedBatch.isError, true)
+  assert.ok(failedBatch.text.includes("edits[1] found 0 matches"))
+  assert.equal(approvalPrompts, 1, "unmatched batch edit must fail pre-approval")
+  assert.ok(
+    (await readFile(appFile, "utf8")).includes("const prefix = 'Hello'"),
+    "failed batch edit must not partially mutate disk",
+  )
+
+  const goodBatch = await rctx.toolRegistry.execute(
+    {
+      id: "batch-ok",
+      name: "edit",
+      arguments: JSON.stringify({
+        path: "src-app.ts",
+        edits: [
+          { oldText: "const prefix = 'Hello'", newText: "const prefix = 'Hi $&'" },
+          { oldText: "export const VERSION = 7", newText: "export const VERSION = 8\nexport const READY = true" },
+        ],
+      }),
+    },
+    { cwd: ws },
+  )
+  assert.equal(goodBatch.isError, false)
+  assert.equal(approvalPrompts, 2)
+  assert.ok(goodBatch.text.includes("Edited src-app.ts (+3 -2)"))
+  assert.ok(goodBatch.text.includes("-  const prefix = 'Hello'"))
+  assert.ok(goodBatch.text.includes("+  const prefix = 'Hi $&'"))
+  assert.ok(goodBatch.text.includes("+export const READY = true"))
+  assert.ok(lastApprovalRequest?.previewDiff?.includes("Edited src-app.ts (+3 -2)"))
+
+  // 6. /undo interaction: if the only read of a file happened in an undone turn, next turn cannot blind-edit it
+  const undoTarget = join(ws, "undo-read.ts")
+  await writeFile(undoTarget, "export const x = 10\n", "utf8")
+  scripted.push(
+    async () => ({
+      role: "assistant",
+      text: "",
+      finishReason: "tool_calls",
+      toolCalls: [{ id: "u-r1", name: "read", arguments: JSON.stringify({ path: "undo-read.ts" }) }],
+    }),
+    async () => ({ role: "assistant", text: "Read undo-read.ts.", finishReason: "stop" }),
+  )
+  await rctx.agent.run({ userText: "Read undo-read.ts" })
+  const undone = await rctx.agent.undoLastTurn()
+  assert.equal(undone.undone, true)
+
+  const editAfterUndoneRead = await rctx.toolRegistry.execute(
+    {
+      id: "u-e1",
+      name: "edit",
+      arguments: JSON.stringify({
+        path: "undo-read.ts",
+        oldText: "x = 10",
+        newText: "x = 20",
+      }),
+    },
+    { cwd: ws },
+  )
+  assert.equal(editAfterUndoneRead.isError, true)
+  assert.ok(
+    editAfterUndoneRead.text.includes("before reading it"),
+    "undone read must not leave stale edit permission behind",
+  )
+
+  // 7. TuiRenderer: default collapsed split-diff preview (left=remove, right=add) + Ctrl+E expand
+  const colorTheme = createTuiTheme(true)
+  const plainTheme = createTuiTheme(false)
+  const uiState = new TuiState()
+  let frame = ""
+  const uiRenderer = new TuiRenderer((chunk) => { frame = chunk }, colorTheme, () => 34, () => 96)
+  let plainFrame = ""
+  const plainRenderer = new TuiRenderer((chunk) => { plainFrame = chunk }, plainTheme, () => 34, () => 96)
+
+  // Build a 14-line file diff so collapsed view truncates at 8 lines and shows "Ctrl+E to expand"
+  const longWriteRes = await rctx.toolRegistry.execute(
+    {
+      id: "long-w1",
+      name: "write",
+      arguments: JSON.stringify({
+        path: "twelve-lines.ts",
+        content: Array.from({ length: 14 }, (_, i) => `export const L_${i + 1} = ${i + 1}`).join("\n") + "\n",
+      }),
+    },
+    { cwd: ws },
+  )
+  assert.equal(longWriteRes.isError, false)
+
+  uiState.sync(
+    [
+      { role: "user", text: "Update src-app.ts and create twelve-lines.ts" },
+      {
+        role: "assistant",
+        text: "Done.",
+        toolCalls: [
+          {
+            id: "tc-diff-1",
+            name: "edit",
+            arguments: JSON.stringify({ path: "src-app.ts", oldText: "a", newText: "b" }),
+          },
+          {
+            id: "tc-diff-long",
+            name: "write",
+            arguments: JSON.stringify({ path: "twelve-lines.ts", content: "..." }),
+          },
+        ],
+      },
+      {
+        role: "tool",
+        toolCallId: "tc-diff-1",
+        text: goodBatch.text,
+        isError: false,
+      },
+      {
+        role: "tool",
+        toolCallId: "tc-diff-long",
+        text: longWriteRes.text,
+        isError: false,
+      },
+    ],
+    [],
+  )
+
+  // WITHOUT toggling Ctrl+E (collapsed by default):
+  uiRenderer.render(uiState)
+  plainRenderer.render(uiState)
+  assert.ok(frame.includes("src-app.ts"), "collapsed tool header should show file path")
+  assert.ok(frame.includes("\x1b[32m+3\x1b[39m"), "collapsed header should keep original green +added badge")
+  assert.ok(frame.includes("\x1b[31m-2\x1b[39m"), "collapsed header should keep original red -removed badge")
+  assert.ok(frame.includes("\x1b[48;2;54;43;44m"), "removed diff row should use DSH #362b2c background")
+  assert.ok(frame.includes("\x1b[48;2;43;53;44m"), "added diff row should use DSH #2b352c background")
+  assert.ok(frame.includes("\x1b[38;2;206;114;126mello"), "changed removed token should highlight in dusty rose")
+  assert.ok(frame.includes("\x1b[38;2;102;180;126mi $&"), "changed added token should highlight in sage green")
+  assert.ok(frame.includes("\x1b[38;2;199;207;215m  const prefix = 'H"), "unchanged intraline prefix should stay neutral silver")
+  assert.ok(!plainFrame.includes("--- a/"), "inline diff should hide raw git --- header noise")
+  assert.ok(!plainFrame.includes("@@ -"), "inline diff should hide raw @@ hunk header noise")
+  assert.ok(plainFrame.includes("2 -   const prefix = 'Hello'"), "inline diff should show numbered removed line by default")
+  assert.ok(plainFrame.includes("2 +   const prefix = 'Hi $&'"), "inline diff should show numbered added line by default")
+  assert.ok(plainFrame.includes("1 │ export function greet(name: string) {"), "inline diff should show numbered context line")
+  assert.ok(plainFrame.includes("Ctrl+E to expand"), "collapsed long diff should show Ctrl+E expand hint")
+  assert.ok(!plainFrame.includes("L_14 = 14"), "collapsed long diff should hide lines beyond preview limit")
+
+  // Toggling Ctrl+E on both tools expands all lines and clears the truncation hints
+  uiState.toggleTool("tc-diff-1")
+  uiState.toggleTool("tc-diff-long")
+  plainRenderer.render(uiState)
+  assert.ok(plainFrame.includes("14 + export const L_14 = 14"), "expanded diff must show full numbered file diff")
+  assert.ok(!plainFrame.includes("Ctrl+E to expand"), "expanded diff should no longer show expand hint")
+
+  // Approval popup also renders side-by-side previewDiff instead of raw JSON
+  uiState.setApproval({
+    callId: "ap-1",
+    toolName: "edit",
+    reason: "This tool changes a file and needs your approval.",
+    arguments: JSON.stringify({ path: "src-app.ts", oldText: "raw_json_hidden", newText: "b" }),
+    previewDiff: goodBatch.text,
+  })
+  uiRenderer.render(uiState)
+  assert.ok(!frame.includes("raw_json_hidden"), "approval popup should show previewDiff rather than raw JSON")
+  assert.ok(frame.includes("export const READY = true"))
+
+  await runtime.dispose()
+  await ctx.fiber.dispose()
+} finally {
+  await rm(ws, { recursive: true, force: true })
+}
