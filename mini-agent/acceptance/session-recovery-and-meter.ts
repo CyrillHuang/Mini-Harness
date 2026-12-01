@@ -101,7 +101,7 @@ try {
           text: "truncated output",
           toolCalls: [{ id: "partial-tc", name: "read", arguments: "{\"pa" }],
           finishReason: "length",
-          usage: { inputTokens: 42, outputTokens: 10, totalTokens: 52 },
+          usage: { inputTokens: 42, cachedInputTokens: 21, outputTokens: 10, totalTokens: 52 },
         }
       }
       return { role: "assistant", text: "ok", finishReason: "stop" }
@@ -112,8 +112,16 @@ try {
 
   const s1 = ctx.sessions.create({ cwd: wsDir, name: "s1" })
   ctx.sessions.select(s1.sessionId)
+  const beforeUsage = ctx.agent.contextUsage()
+  if (beforeUsage.baselineKind !== "estimated" || beforeUsage.contextWindow <= 0) {
+    throw new Error(`expected initial estimated contextUsage, got ${JSON.stringify(beforeUsage)}`)
+  }
   const r1 = await ctx.agent.run({ userText: "first" })
   if (r1.reason.kind !== "max-tokens") throw new Error(`expected max-tokens, got ${r1.reason.kind}`)
+  const afterUsage = ctx.agent.contextUsage()
+  if (afterUsage.baselineKind !== "usage" || afterUsage.cacheHitRatio !== 0.5) {
+    throw new Error(`expected usage-anchored contextUsage with 50% cache, got ${JSON.stringify(afterUsage)}`)
+  }
   if (!s1.toolCallPairs().complete) throw new Error("max-tokens left orphaned toolCalls in session")
   if (s1.messages().filter((m) => m.role === "user").length !== 1) {
     throw new Error("AGENTS.md should not inject fake user/message into session history")
@@ -121,6 +129,11 @@ try {
 
   const s2 = ctx.sessions.create({ cwd: wsDir, name: "s2" })
   ctx.sessions.select(s2.sessionId)
+  // Switching sessions must not inherit s1's usage anchor!
+  const s2Before = ctx.agent.contextUsage()
+  if (s2Before.baselineKind !== "estimated") {
+    throw new Error(`switching sessions leaked prior usage anchor: ${JSON.stringify(s2Before)}`)
+  }
   await ctx.agent.run({ userText: "second" })
 
   if (seenSystems.length !== 2 || !seenSystems.every((s) => s.includes("concise bullet points"))) {

@@ -6,6 +6,7 @@ import {
   type ReasoningEffort,
   type SupportedProviderId,
 } from "../llm/providers.js"
+import { APPROVAL_MODES, type ApprovalMode } from "../tools/permission-rules.js"
 import {
   displayWidth,
   fitDisplayWidth,
@@ -389,6 +390,94 @@ export class ProviderPicker {
             return isSelected ? this.theme.selected(fitted) : fitted
           }),
           "",
+          this.theme.muted("  Up/Down move  Enter select  Esc back"),
+        ]
+        writeFrame(this.write, lines, "\x1b[?25l")
+      }
+
+      input.on("keypress", onKeypress)
+      output.on("resize", render)
+      signal.addEventListener("abort", onAbort, { once: true })
+      render()
+    })
+  }
+
+  async pickApprovalMode(
+    current: ApprovalMode,
+    signal: AbortSignal,
+  ): Promise<ApprovalMode | undefined> {
+    if (!input.isTTY) return undefined
+
+    const details: Record<ApprovalMode, { title: string; subtitle: string }> = {
+      default: {
+        title: "Default",
+        subtitle: "Ask before sensitive operations (L0 rules + manual approval).",
+      },
+      auto: {
+        title: "Auto",
+        subtitle: "Automatically decide if commands run (L0 rules + L1 safety reviewer, fail-closed).",
+      },
+    }
+    let selected = Math.max(0, APPROVAL_MODES.indexOf(current))
+
+    emitKeypressEvents(input)
+    input.setRawMode(true)
+    input.resume()
+
+    return await new Promise<ApprovalMode | undefined>((resolve) => {
+      let settled = false
+      const finish = (value: ApprovalMode | undefined) => {
+        if (settled) return
+        settled = true
+        input.off("keypress", onKeypress)
+        output.off("resize", render)
+        signal.removeEventListener("abort", onAbort)
+        input.setRawMode(false)
+        this.write("\x1b[?25h")
+        resolve(value)
+      }
+      const onAbort = () => finish(undefined)
+
+      const onKeypress = (
+        text: string | undefined,
+        key: { name?: string; ctrl?: boolean; sequence?: string },
+      ) => {
+        if (isMouseSequence(text, key.sequence)) return
+        if (key.name === "escape" || (key.ctrl && key.name === "c")) {
+          finish(undefined)
+          return
+        }
+        if (key.name === "up" || key.name === "k") {
+          selected = (selected - 1 + APPROVAL_MODES.length) % APPROVAL_MODES.length
+        } else if (key.name === "down" || key.name === "j") {
+          selected = (selected + 1) % APPROVAL_MODES.length
+        } else if (key.name === "return") {
+          finish(APPROVAL_MODES[selected])
+          return
+        }
+        render()
+      }
+
+      const render = () => {
+        if (settled) return
+        const lines = [
+          "",
+          this.theme.assistant("  Approval Mode"),
+          this.theme.muted("  L0 rules in settings.json always run first (deny > ask > allow)."),
+          "",
+          ...APPROVAL_MODES.flatMap((mode, idx) => {
+            const isSelected = idx === selected
+            const marker = isSelected ? ">" : " "
+            const activeTag = mode === current ? " [active]" : ""
+            const info = details[mode]
+            const titleLine = fitDisplayWidth(`  ${marker} ${info.title}${activeTag}`, this.columns())
+            const subLine = this.theme.muted(fitDisplayWidth(`      ${info.subtitle}`, this.columns()).trimEnd())
+            return [
+              isSelected ? this.theme.selected(titleLine) : titleLine,
+              subLine,
+              "",
+            ]
+          }),
           this.theme.muted("  Up/Down move  Enter select  Esc back"),
         ]
         writeFrame(this.write, lines, "\x1b[?25l")

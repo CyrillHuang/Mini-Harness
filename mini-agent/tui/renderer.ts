@@ -1,4 +1,6 @@
+import type { ContextUsageSnapshot } from "../agent/service.js"
 import type { SubagentTraceSnapshot } from "../subagents/types.js"
+import { suggestAllowRule } from "../tools/permission-rules.js"
 import { thinkingToggleId, type TuiState } from "./state.js"
 import { displayWidth, fitDisplayWidth, layoutInputLines, wrapLine, writeFrame } from "./terminal.js"
 import type { TuiTheme } from "./theme.js"
@@ -51,9 +53,13 @@ export class TuiRenderer {
     let cursorColumn: number
 
     if (state.approval) {
+      const suggested = suggestAllowRule(state.approval.toolName, state.approval.arguments)
+      const approvalHint = suggested
+        ? "Ctrl+E expand  Y allow once  A always allow  N reject  Esc / Ctrl+C cancel"
+        : "Ctrl+E expand  Y + Enter allow once  N + Enter reject  Esc / Ctrl+C cancel"
       footer = [
         this.theme.warning(
-          fitDisplayWidth("Ctrl+E expand  Y + Enter allow once  N + Enter reject  Esc / Ctrl+C cancel", columns).trimEnd(),
+          fitDisplayWidth(approvalHint, columns).trimEnd(),
         ),
         separator,
         "> " + state.approvalInput,
@@ -104,6 +110,9 @@ export class TuiRenderer {
         ...inputLayout.lines,
         separator,
       ]
+      if (state.contextUsage) {
+        footer.push(formatContextStatusBar(state.contextUsage, columns, this.theme))
+      }
       cursorRowOffset = 3 + inputLayout.cursorRow
       cursorColumn = inputLayout.cursorCol
     }
@@ -329,6 +338,10 @@ export class TuiRenderer {
       ]
       if (state.approval.arguments) {
         approvalBlock.push(...this.wrapBlock(state.approval.arguments.slice(0, 400)))
+      }
+      const suggested = suggestAllowRule(state.approval.toolName, state.approval.arguments)
+      if (suggested) {
+        approvalBlock.push(this.theme.muted(`Always allow rule (A + Enter): ${suggested}`))
       }
       blocks.push(approvalBlock)
     }
@@ -577,4 +590,62 @@ function truncatePreviewLines(
 
 function SLASH_NAME_WIDTHS(commands: ReadonlyArray<{ name: string }>): number[] {
   return commands.map((cmd) => cmd.name.length)
+}
+
+export function formatTokenCount(tokens: number): string {
+  const safe = Math.max(0, Math.round(tokens))
+  if (safe < 1000) return String(safe)
+  if (safe < 100_000) {
+    const scaled = (safe / 1000).toFixed(1)
+    return (scaled.endsWith(".0") ? scaled.slice(0, -2) : scaled) + "k"
+  }
+  return `${Math.round(safe / 1000)}k`
+}
+
+/** 渲染底部单行上下文进度条：模型 · 思考强度   [████░░░░░░] 38% (24.8k/65.5k · cache 82%) */
+export function formatContextStatusBar(
+  usage: ContextUsageSnapshot,
+  columns: number,
+  theme: TuiTheme,
+): string {
+  const barWidth = 10
+  const clampedRatio = Math.max(0, Math.min(1, usage.ratio))
+  const filled = Math.round(clampedRatio * barWidth)
+  const bar = `[${"█".repeat(filled)}${"░".repeat(barWidth - filled)}]`
+  const pct = `${Math.min(999, Math.round(usage.ratio * 100))}%`
+  const usedPrefix = usage.baselineKind === "estimated" ? "~" : ""
+  const counts = `${usedPrefix}${formatTokenCount(usage.usedTokens)}/${formatTokenCount(usage.contextWindow)}`
+  const cachePart = usage.cacheHitRatio !== undefined
+    ? ` · cache ${Math.round(usage.cacheHitRatio * 100)}%`
+    : ""
+  const detailText = `(${counts}${cachePart})`
+  const barText = `${bar} ${pct}`
+
+  const paintPressure = usage.ratio >= 0.8
+    ? theme.error
+    : usage.ratio >= 0.6
+      ? theme.warning
+      : theme.success
+
+  const modelLabel = usage.model && usage.model !== "(not selected)"
+    ? usage.model
+    : usage.provider
+  const leftRaw = [modelLabel, usage.effort, usage.approvalMode]
+    .filter((part): part is string => Boolean(part))
+    .join(" · ")
+  const rightRaw = `${barText} ${detailText}`
+
+  const rightWidth = displayWidth(rightRaw)
+  if (columns <= rightWidth) {
+    return paintPressure(fitDisplayWidth(barText, columns).trimEnd())
+  }
+
+  const maxLeftWidth = columns - rightWidth - 3
+  if (maxLeftWidth <= 0) {
+    return `${paintPressure(barText)} ${theme.muted(detailText)}`
+  }
+  const leftTrimmed = displayWidth(leftRaw) > maxLeftWidth
+    ? fitDisplayWidth(leftRaw, maxLeftWidth).trimEnd()
+    : leftRaw
+  return `${theme.muted(leftTrimmed)}   ${paintPressure(barText)} ${theme.muted(detailText)}`
 }

@@ -1,3 +1,4 @@
+import type { ContextUsageSnapshot } from "../agent/service.js"
 import type { LogEntry, TurnEndReason } from "../session/session.js"
 import type { SubagentTraceSnapshot } from "../subagents/types.js"
 import type { ApprovalOutcome, ApprovalRequest } from "../tools/permission.js"
@@ -22,6 +23,7 @@ export class TuiState {
   scrollOffset = 0
   reason?: TurnEndReason
   notice?: string
+  contextUsage?: ContextUsageSnapshot
   approval?: ApprovalRequest
   approvalQueueSize = 0
   approvalInput = ""
@@ -52,6 +54,7 @@ export class TuiState {
     this.scrollOffset = 0
     this.reason = undefined
     this.notice = undefined
+    this.contextUsage = undefined
     this.approval = undefined
     this.approvalQueueSize = 0
     this.approvalInput = ""
@@ -188,6 +191,10 @@ export class TuiState {
 
   setNotice(notice: string | undefined): void {
     this.notice = notice
+  }
+
+  setContextUsage(usage: ContextUsageSnapshot | undefined): void {
+    this.contextUsage = usage
   }
 
   clearApproval(): void {

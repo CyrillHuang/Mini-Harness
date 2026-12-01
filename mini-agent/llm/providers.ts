@@ -5,10 +5,13 @@ import { readJsonSafeSync, writeJsonAtomicSync } from "../core/fs-atomic.js"
 import { agentStateDir } from "../session/storage-path.js"
 import { createLlmRequestError } from "./errors.js"
 import {
+  callOpenAICompatibleModel,
   createOpenAICompatibleAdapter,
+  createOpenAICompatibleRequest,
   listOpenAICompatibleModels,
   type ReasoningEffort,
 } from "./openai-compatible.js"
+import type { Message } from "../types.js"
 import type { LlmAdapter } from "./service.js"
 
 export type { ReasoningEffort }
@@ -321,6 +324,34 @@ export class ProviderConfigService extends Service {
     )
   }
 
+  /**
+   * 复用当前 provider + model、强制关闭思考（effort: "off"）发起一次性轻量请求，
+   * 专供 Auto 模式 L1 安全分类器使用（不带工具、短超时、低延迟）。
+   */
+  async reviewWithFastModel(
+    messages: Message[],
+    system: string,
+    signal?: AbortSignal,
+    timeoutMs = 12_000,
+  ): Promise<string> {
+    const id = this._activeProvider
+    const spec = PROVIDER_SPECS[id]
+    const settings = this.resolveSettings(id)
+    if (!settings.apiKey) throw missingKeyError(id)
+    if (!settings.model) throw missingModelError(id)
+
+    const request = {
+      ...createOpenAICompatibleRequest(settings.model, messages, [], system),
+      ...spec.extraBody("off"),
+    }
+    const reply = await callOpenAICompatibleModel(
+      { baseUrl: settings.baseUrl, apiKey: settings.apiKey, timeoutMs },
+      request,
+      signal,
+    )
+    return reply.text
+  }
+
   private resolveDefaultProvider(): SupportedProviderId {
     if (this.cliOverrideProvider) return this.cliOverrideProvider
     if (this.defaultProvider) return this.defaultProvider
@@ -465,7 +496,12 @@ export class ProviderConfigService extends Service {
   }
 
   private persistSettings(): void {
-    const payload: SettingsFile = {
+    const raw = readJsonSafeSync(this.settingsFile)
+    const existing = raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {}
+    const payload: Record<string, unknown> = {
+      ...existing,
       version: 1,
       ...(this.defaultProvider ? { defaultProvider: this.defaultProvider } : {}),
       defaultEffort: this.defaultEffort,

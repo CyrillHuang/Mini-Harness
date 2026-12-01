@@ -23,6 +23,16 @@ import { SessionPicker } from "./tui/session-picker.js"
 import { WorkspacePicker } from "./tui/workspace-picker.js"
 import type { SubagentStopReason } from "./subagents/types.js"
 import type { ApprovalOutcome, ApprovalRequest } from "./tools/permission.js"
+import {
+  addPermissionRule,
+  isApprovalMode,
+  loadApprovalMode,
+  loadPermissionRules,
+  removePermissionRule,
+  saveApprovalMode,
+  settingsFilePath,
+  suggestAllowRule,
+} from "./tools/permission-rules.js"
 import type { ToolCall } from "./types.js"
 
 declare module "@deepseek-ai/cordis" {
@@ -210,6 +220,7 @@ export class TuiPlugin extends Service {
             this.ctx.sessions.select(session.sessionId)
           }
           this.syncSessionModel(isExistingSession)
+          await syncSystemPromptSections(this.ctx)
           const recoveryNotice = this.ctx.agent.session.consumeRecoveryNotice()
           this.state.resetSession()
           this.state.setNotice(recoveryNotice)
@@ -320,19 +331,36 @@ export class TuiPlugin extends Service {
         return
       }
       if (this.approvalQueue.length > 0) {
+        const currentApproval = this.approvalQueue[0]?.request
+        const suggested = currentApproval
+          ? suggestAllowRule(currentApproval.toolName, currentApproval.arguments)
+          : undefined
         if (key.name === "escape") {
           this.resolveCurrentApproval("cancelled")
         } else if (key.name === "return" && !key.shift) {
-          if (this.state.approvalInput === "y") this.resolveCurrentApproval("allowed-once")
-          else if (this.state.approvalInput === "n") this.resolveCurrentApproval("rejected")
+          if (this.state.approvalInput === "y") {
+            this.resolveCurrentApproval("allowed-once")
+          } else if (this.state.approvalInput === "a" && suggested) {
+            try {
+              addPermissionRule("allow", suggested)
+            } catch {
+              // ignore persistence errors so approval flow never deadlocks
+            }
+            this.resolveCurrentApproval("allowed-once")
+          } else if (this.state.approvalInput === "n") {
+            this.resolveCurrentApproval("rejected")
+          }
         } else if (key.ctrl && key.name === "e") {
           this.toggleApprovalTool()
         } else if (key.name === "backspace" || key.name === "delete") {
           this.state.clearApprovalInput()
           this.renderer.render(this.state)
-        } else if (text?.toLowerCase() === "y" || text?.toLowerCase() === "n") {
-          this.state.setApprovalInput(text.toLowerCase())
-          this.renderer.render(this.state)
+        } else {
+          const ch = text?.toLowerCase()
+          if (ch === "y" || ch === "n" || (ch === "a" && suggested)) {
+            this.state.setApprovalInput(ch)
+            this.renderer.render(this.state)
+          }
         }
         return
       }
@@ -528,6 +556,16 @@ export class TuiPlugin extends Service {
 
   private syncState(messages = this.currentMessages()): void {
     this.state.sync(messages, this.ctx.agent.session.entries())
+    this.refreshContextUsage(messages)
+  }
+
+  private refreshContextUsage(messages?: ReturnType<TuiPlugin["currentMessages"]>): void {
+    const usage = this.ctx.agent.contextUsage(messages)
+    this.state.setContextUsage({
+      ...usage,
+      effort: this.ctx.providers.effort,
+      approvalMode: loadApprovalMode(),
+    })
   }
 
   private moveToolFocus(direction: 1 | -1): void {
@@ -678,12 +716,20 @@ export class TuiPlugin extends Service {
       const activeJobs = jobs.filter((j) => j.status === "running" || j.status === "stopping").length
       const subagentCount = session.entries().filter((e) => e.type === "subagent/catalog").length
       const logPath = session.filePath ?? "(in-memory)"
+      const ctxUsage = this.ctx.agent.contextUsage()
+      const ctxPrefix = ctxUsage.baselineKind === "estimated" ? "~" : ""
+      const ctxPct = Math.round(ctxUsage.ratio * 100)
+      const cacheInfo = ctxUsage.cacheHitRatio !== undefined
+        ? `, cache ${Math.round(ctxUsage.cacheHitRatio * 100)}%`
+        : ""
       this.state.setNotice([
         `Session:    ${session.sessionName}`,
         `Session ID: ${session.sessionId}`,
         `Workspace:  ${session.cwd ?? "(none)"}`,
         `Log file:   ${logPath}`,
         `Model:      ${modelLabel}`,
+        `Approval:   ${loadApprovalMode()}`,
+        `Context:    ${ctxPrefix}${ctxUsage.usedTokens} / ${ctxUsage.contextWindow} tokens (${ctxPct}%${cacheInfo})`,
         `History:    ${session.messages().length} visible messages / ${session.entries().length} log entries`,
         `Activity:   ${activeJobs} active job(s), ${subagentCount} subagent run(s)`,
       ].join("\n"))
@@ -737,6 +783,16 @@ export class TuiPlugin extends Service {
 
     if (name === "/effort") {
       await this.handleEffortCommand(arg)
+      return
+    }
+
+    if (name === "/mode") {
+      await this.handleModeCommand(arg)
+      return
+    }
+
+    if (name === "/permissions") {
+      this.handlePermissionsCommand(arg)
       return
     }
 
@@ -844,6 +900,7 @@ export class TuiPlugin extends Service {
       const updated = this.ctx.providers.selectProvider(target)
       this.ctx.agent.setProvider(updated.id)
       await this.ctx.agent.session.recordModel(updated.id, updated.model || undefined, updated.effort)
+      this.refreshContextUsage()
       const modelHint = updated.model
         ? `Model: ${updated.model}`
         : "Model: (not selected — run /model to fetch & pick a model)"
@@ -873,6 +930,7 @@ export class TuiPlugin extends Service {
     const updated = this.ctx.providers.selectProvider(picked.providerId)
     this.ctx.agent.setProvider(updated.id)
     await this.ctx.agent.session.recordModel(updated.id, updated.model || undefined, updated.effort)
+    this.refreshContextUsage()
     const modelHint = updated.model
       ? `Model: ${updated.model}`
       : "Model: (not selected — run /model to fetch & pick a model)"
@@ -895,6 +953,7 @@ export class TuiPlugin extends Service {
     if (arg) {
       const updated = this.ctx.providers.setModel(arg)
       await this.ctx.agent.session.recordModel(updated.id, updated.model || undefined, updated.effort)
+      this.refreshContextUsage()
       this.state.setNotice(`Model switched to ${updated.model} (${updated.id})`)
       this.renderer.render(this.state)
       return
@@ -926,6 +985,7 @@ export class TuiPlugin extends Service {
     if (!pickedModel) return
     const updated = this.ctx.providers.setModel(pickedModel)
     await this.ctx.agent.session.recordModel(updated.id, updated.model || undefined, updated.effort)
+    this.refreshContextUsage()
     this.state.setNotice(`Model switched to ${updated.model} (${updated.id})`)
     this.renderer.render(this.state)
   }
@@ -940,6 +1000,7 @@ export class TuiPlugin extends Service {
       }
       const updated = this.ctx.providers.setEffort(normalized)
       await this.ctx.agent.session.recordModel(updated.id, updated.model || undefined, updated.effort)
+      this.refreshContextUsage()
       this.state.setNotice(`Reasoning effort set to: ${updated.effort}`)
       this.renderer.render(this.state)
       return
@@ -952,7 +1013,91 @@ export class TuiPlugin extends Service {
     if (!picked) return
     const updated = this.ctx.providers.setEffort(picked)
     await this.ctx.agent.session.recordModel(updated.id, updated.model || undefined, updated.effort)
+    this.refreshContextUsage()
     this.state.setNotice(`Reasoning effort set to: ${updated.effort}`)
+    this.renderer.render(this.state)
+  }
+
+  private async handleModeCommand(arg: string): Promise<void> {
+    if (arg) {
+      const normalized = arg.trim().toLowerCase()
+      if (!isApprovalMode(normalized)) {
+        this.state.setNotice(`Unsupported mode: ${arg}\nSupported modes: default, auto`)
+        this.renderer.render(this.state)
+        return
+      }
+      saveApprovalMode(normalized)
+      this.refreshContextUsage()
+      this.state.setNotice(
+        normalized === "auto"
+          ? "Approval mode set to: auto (L0 rules + L1 safety reviewer, fail-closed to manual approval)"
+          : "Approval mode set to: default (L0 rules + ask before sensitive operations)",
+      )
+      this.renderer.render(this.state)
+      return
+    }
+
+    if (!this.runOverlay) return
+    const picked = await this.runOverlay((signal) =>
+      this.providerPicker.pickApprovalMode(loadApprovalMode(), signal),
+    )
+    if (!picked) return
+    saveApprovalMode(picked)
+    this.refreshContextUsage()
+    this.state.setNotice(
+      picked === "auto"
+        ? "Approval mode set to: auto (L0 rules + L1 safety reviewer, fail-closed to manual approval)"
+        : "Approval mode set to: default (L0 rules + ask before sensitive operations)",
+    )
+    this.renderer.render(this.state)
+  }
+
+  private handlePermissionsCommand(arg: string): void {
+    const trimmed = arg.trim()
+    if (!trimmed) {
+      const rules = loadPermissionRules()
+      const mode = loadApprovalMode()
+      const fmt = (items: readonly string[]) => (items.length > 0 ? items.join(", ") : "(none)")
+      this.state.setNotice([
+        `L0 Permission Rules (mode: ${mode}, priority: deny > ask > allow)`,
+        `Config file: ${settingsFilePath()}`,
+        `  deny:  ${fmt(rules.deny)}`,
+        `  ask:   ${fmt(rules.ask)}`,
+        `  allow: ${fmt(rules.allow)}`,
+        "Usage:",
+        "  /permissions allow <rule>    e.g. /permissions allow bash:git status *",
+        "  /permissions ask <rule>      e.g. /permissions ask bash:git push *",
+        "  /permissions deny <rule>     e.g. /permissions deny bash:rm -rf *",
+        "  /permissions remove <rule>",
+      ].join("\n"))
+      this.renderer.render(this.state)
+      return
+    }
+
+    const spaceIdx = trimmed.search(/\s/)
+    const action = (spaceIdx < 0 ? trimmed : trimmed.slice(0, spaceIdx)).toLowerCase()
+    const rule = spaceIdx < 0 ? "" : trimmed.slice(spaceIdx + 1).trim()
+    if (!rule || !["allow", "ask", "deny", "remove"].includes(action)) {
+      this.state.setNotice(
+        "Usage: /permissions [allow|ask|deny|remove <rule>]\nExample: /permissions allow bash:git status *",
+      )
+      this.renderer.render(this.state)
+      return
+    }
+
+    if (action === "remove") {
+      const { removed } = removePermissionRule(rule)
+      this.state.setNotice(
+        removed
+          ? `Removed permission rule: ${rule}`
+          : `Permission rule not found: ${rule}`,
+      )
+      this.renderer.render(this.state)
+      return
+    }
+
+    const { rule: saved } = addPermissionRule(action as "allow" | "ask" | "deny", rule)
+    this.state.setNotice(`Saved L0 ${action} rule: ${saved}`)
     this.renderer.render(this.state)
   }
 
@@ -1004,6 +1149,7 @@ export class TuiPlugin extends Service {
     }
 
     const applied = this.syncSessionModel(isExistingSession)
+    await syncSystemPromptSections(this.ctx)
     const session = this.ctx.agent.session
     const recoveryNotice = session.consumeRecoveryNotice()
     this.state.resetSession()
