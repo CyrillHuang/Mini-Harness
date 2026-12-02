@@ -17,11 +17,11 @@ import type { LlmAdapter } from "./service.js"
 export type { ReasoningEffort }
 export type SupportedProviderId = "qwen" | "deepseek"
 
-export const REASONING_EFFORTS: readonly ReasoningEffort[] = ["off", "low", "high", "max"]
+export const REASONING_EFFORTS: readonly ReasoningEffort[] = ["off", "low", "medium", "high", "max"]
 export const DEFAULT_REASONING_EFFORT: ReasoningEffort = "high"
 
 export function isReasoningEffort(value: string): value is ReasoningEffort {
-  return value === "off" || value === "low" || value === "high" || value === "max"
+  return value === "off" || value === "low" || value === "medium" || value === "high" || value === "max"
 }
 
 export type ProviderSpec = Readonly<{
@@ -49,6 +49,7 @@ export const PROVIDER_SPECS: Readonly<Record<SupportedProviderId, ProviderSpec>>
     extraBody: (effort) => {
       if (effort === "off") return { enable_thinking: false }
       if (effort === "low") return { enable_thinking: true, thinking_budget: 2048 }
+      if (effort === "medium") return { enable_thinking: true, thinking_budget: 4096 }
       if (effort === "high") return { enable_thinking: true, thinking_budget: 8192 }
       return { enable_thinking: true }
     },
@@ -57,7 +58,7 @@ export const PROVIDER_SPECS: Readonly<Record<SupportedProviderId, ProviderSpec>>
     id: "deepseek",
     label: "DeepSeek",
     defaultBaseUrl: "https://api.deepseek.com/v1",
-    defaultContextWindow: 65536,
+    defaultContextWindow: 131072,
     baseUrlEnv: "DEEPSEEK_BASE_URL",
     apiKeyEnv: "DEEPSEEK_API_KEY",
     modelEnv: "DEEPSEEK_MODEL",

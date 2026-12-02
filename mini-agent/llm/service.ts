@@ -1,6 +1,12 @@
 import { Service, type Context } from "@deepseek-ai/cordis"
 import type { AssistantReply, LlmDelta, Message, ToolSchema } from "../types.js"
 
+export type ReasoningEffort = "off" | "low" | "medium" | "high" | "max"
+
+export type LlmCallOptions = {
+  effort?: ReasoningEffort
+}
+
 export type LlmAdapter = {
   /** 当前 adapter 对应的远端模型信息。 */
   model?: string
@@ -10,6 +16,7 @@ export type LlmAdapter = {
     tools: ToolSchema[],
     signal?: AbortSignal,
     system?: string,
+    options?: LlmCallOptions,
   ): Promise<AssistantReply>
 
   stream?(
@@ -17,6 +24,7 @@ export type LlmAdapter = {
     tools: ToolSchema[],
     signal?: AbortSignal,
     system?: string,
+    options?: LlmCallOptions,
   ): AsyncIterable<LlmDelta>
 }
 
@@ -68,13 +76,14 @@ export class LlmService extends Service {
     tools: ToolSchema[],
     signal?: AbortSignal,
     system?: string,
+    options?: LlmCallOptions,
   ): Promise<AssistantReply> {
     const adapter = this.adapters.get(provider)
     if (!adapter) {
       throw new Error(`Unknown LLM provider: ${provider}`)
     }
 
-    return adapter.call(messages, tools, signal, system)
+    return adapter.call(messages, tools, signal, system, options)
   }
 
   stream(
@@ -83,6 +92,7 @@ export class LlmService extends Service {
     tools: ToolSchema[],
     signal?: AbortSignal,
     system?: string,
+    options?: LlmCallOptions,
   ): AsyncIterable<LlmDelta> {
     const adapter = this.adapters.get(provider)
     if (!adapter) {
@@ -92,7 +102,7 @@ export class LlmService extends Service {
       throw new Error(`LLM provider does not support streaming: ${provider}`)
     }
 
-    return adapter.stream(messages, tools, signal, system)
+    return adapter.stream(messages, tools, signal, system, options)
   }
 
   supportsStream(provider: string): boolean {

@@ -34,6 +34,7 @@ export class TuiState {
   reason?: TurnEndReason
   notice?: string
   compactingNotice?: string
+  queuedSteers: readonly string[] = []
   contextUsage?: ContextUsageSnapshot
   approval?: ApprovalRequest
   approvalQueueSize = 0
@@ -67,6 +68,7 @@ export class TuiState {
     this.reason = undefined
     this.notice = undefined
     this.compactingNotice = undefined
+    this.queuedSteers = []
     this.contextUsage = undefined
     this.approval = undefined
     this.approvalQueueSize = 0
@@ -98,6 +100,7 @@ export class TuiState {
   beginTurn(): void {
     this.pendingText = ""
     this.pendingReasoning = ""
+    this.queuedSteers = []
     this.running = true
     this.reason = undefined
     this.approval = undefined
@@ -210,6 +213,26 @@ export class TuiState {
 
   setCompacting(notice: string | undefined): void {
     this.compactingNotice = notice
+  }
+
+  enqueueSteer(text: string): void {
+    this.queuedSteers = [...this.queuedSteers, text]
+  }
+
+  consumeSteers(appliedTexts: readonly string[]): void {
+    if (this.queuedSteers.length === 0 || appliedTexts.length === 0) return
+    const remaining = [...this.queuedSteers]
+    for (const applied of appliedTexts) {
+      const idx = remaining.indexOf(applied)
+      if (idx >= 0) remaining.splice(idx, 1)
+    }
+    this.queuedSteers = remaining
+  }
+
+  drainQueuedSteers(): string[] {
+    const drained = [...this.queuedSteers]
+    this.queuedSteers = []
+    return drained
   }
 
   setContextUsage(usage: ContextUsageSnapshot | undefined): void {

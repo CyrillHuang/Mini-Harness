@@ -1,6 +1,9 @@
 import type { Context } from "@deepseek-ai/cordis"
 import type { Message } from "../types.js"
 
+/** 子 Agent 角色模式：explore（物理只读、支持并发）或 worker（完整读写与命令、独占串行）。 */
+export type SubagentMode = "explore" | "worker"
+
 /** 可持久化的 Session 血缘；根 Session 的 depth 为 0。 */
 export type SessionLineage = Readonly<{
   parentSession?: string
@@ -19,6 +22,8 @@ export type SubagentResult = Readonly<{
   childSessionId: string
   finalText: string
   stopReason: SubagentStopReason
+  /** 若因达到步数预算经无工具收尾步提前汇总，则显式标明，不伪装成普通自然完成。 */
+  stepBudgetReached?: boolean
   error?: string
   /** 子 Agent 到达最终回答前发生过的工具级失败。 */
   toolErrors: readonly SubagentToolError[]
@@ -48,6 +53,7 @@ export type SubagentTraceSnapshot = Readonly<{
   childSessionId: string
   toolCallId?: string
   name: string
+  mode?: SubagentMode
   status: "running" | SubagentStopReason
   messages: readonly Message[]
   pendingText: string

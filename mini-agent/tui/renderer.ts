@@ -31,6 +31,7 @@ export class TuiRenderer {
     reason: TuiState["reason"]
     notice: string | undefined
     compactingNotice: string | undefined
+    queuedSteers: string
     approval: TuiState["approval"]
     approvalPreviewDiff: string | undefined
     approvalQueueSize: number
@@ -185,9 +186,11 @@ export class TuiRenderer {
       )
       const scrolledUp = state.scrollOffset > 0
       const idleHints: ReadonlyArray<[string, string]> = state.running
-        ? (scrolledUp
-            ? [["Enter", "bottom"], ["Ctrl+C", "stop"], ["Up/Down", "scroll"]]
-            : [["Ctrl+C", "stop"], ["Up/Down", "scroll"]])
+        ? (state.input.trim().length > 0
+            ? [["Enter", "steer"], ["Ctrl+C", "stop"], ["Up/Down", "scroll"]]
+            : scrolledUp
+              ? [["Enter", "bottom"], ["Ctrl+C", "stop"], ["Up/Down", "scroll"]]
+              : [["Enter", "steer"], ["Ctrl+C", "stop"], ["Up/Down", "scroll"]])
         : [
             ["Tab/Shift+Tab", "focus"],
             ["Ctrl+E", "expand"],
@@ -284,6 +287,7 @@ export class TuiRenderer {
       .map(([id, outcome]) => id + ":" + outcome)
       .join("\0")
     const startedToolIds = [...state.startedToolIds].sort().join("\0")
+    const queuedSteers = state.queuedSteers.join("\0")
     const cached = this.cachedContent
     if (cached
       && cached.history === state.history
@@ -294,6 +298,7 @@ export class TuiRenderer {
       && cached.reason === state.reason
       && cached.notice === state.notice
       && cached.compactingNotice === state.compactingNotice
+      && cached.queuedSteers === queuedSteers
       && cached.approval === state.approval
       && cached.approvalPreviewDiff === state.approval?.previewDiff
       && cached.approvalQueueSize === state.approvalQueueSize
@@ -317,6 +322,7 @@ export class TuiRenderer {
       reason: state.reason,
       notice: state.notice,
       compactingNotice: state.compactingNotice,
+      queuedSteers,
       approval: state.approval,
       approvalPreviewDiff: state.approval?.previewDiff,
       approvalQueueSize: state.approvalQueueSize,
@@ -514,6 +520,14 @@ export class TuiRenderer {
         lines.push(...renderMarkdownLines(state.pendingText, this.columns(), this.theme))
       }
     }
+    if (state.queuedSteers.length > 0) {
+      for (const steerText of state.queuedSteers) {
+        const preview = steerText.replace(/\s+/g, " ").trim()
+        lines.push(
+          ...this.wrapBlock(`↳ Queued steer (next step): ${preview}`).map(this.theme.borderAccent),
+        )
+      }
+    }
     if (state.compactingNotice) {
       lines.push(this.theme.borderAccent(`● ${state.compactingNotice}`))
     }
@@ -569,10 +583,13 @@ export class TuiRenderer {
     loading: boolean,
   ): void {
     const parsed = parseDelegateArgs(call.arguments)
-    const subagentName = trace?.name ?? parsed.name ?? "Subagent"
+    const subagentMode = trace?.mode ?? parsed.mode
+    const subagentName = trace?.name ?? parsed.name ?? (subagentMode === "explore" ? "Explorer" : "Subagent")
     const summaryLabel = formatSubagentStatus(status, trace)
     const effectiveStatus = trace?.status ?? status
-    const subagentLabel = "subagent: " + subagentName
+    const subagentLabel = subagentMode === "explore"
+      ? `subagent [explore]: ${subagentName}`
+      : `subagent: ${subagentName}`
     const toolLine = "● " + subagentLabel + " [" + summaryLabel + "]"
     const paintedDot = this.paintStatusDot(effectiveStatus)
 
@@ -823,17 +840,16 @@ export class TuiRenderer {
 
     if (!state.input && rawInputLines.length === 1) {
       const promptStr = "❯ "
-      const hintText = state.running
-        ? ""
-        : fitDisplayWidth(
-            "Ask anything, or type / for commands",
-            Math.max(0, innerWidth - displayWidth(promptStr)),
-          ).trimEnd()
+      const rawPlaceholder = state.running
+        ? "Type to steer next step (Enter to queue)..."
+        : "Ask anything, or type / for commands"
+      const hintText = fitDisplayWidth(
+        rawPlaceholder,
+        Math.max(0, innerWidth - displayWidth(promptStr)),
+      ).trimEnd()
       const used = displayWidth(promptStr) + displayWidth(hintText)
       const pad = " ".repeat(Math.max(0, innerWidth - used))
-      const glyph = state.running
-        ? this.theme.subtle(promptStr)
-        : this.theme.promptGlyph(promptStr)
+      const glyph = this.theme.promptGlyph(promptStr)
       return [
         leftEdge + glyph + (hintText ? this.theme.placeholder(hintText) : "") + pad + rightEdge,
       ]
@@ -845,9 +861,7 @@ export class TuiRenderer {
       const body = line.slice(2)
       const used = displayWidth(line)
       const pad = " ".repeat(Math.max(0, innerWidth - used))
-      const styledPrefix = hasPrompt
-        ? (state.running ? this.theme.subtle(prefix) : this.theme.promptGlyph(prefix))
-        : prefix
+      const styledPrefix = hasPrompt ? this.theme.promptGlyph(prefix) : prefix
       return leftEdge + styledPrefix + this.theme.inputText(body) + pad + rightEdge
     })
   }
@@ -921,7 +935,7 @@ function buildToolHeaderDetail(
   return { plain: trimmed }
 }
 
-function parseDelegateArgs(raw: string): { name?: string; prompt?: string } {
+function parseDelegateArgs(raw: string): { name?: string; prompt?: string; mode?: "explore" | "worker" } {
   try {
     const parsed = JSON.parse(raw) as unknown
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {}
@@ -929,6 +943,7 @@ function parseDelegateArgs(raw: string): { name?: string; prompt?: string } {
     return {
       name: typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : undefined,
       prompt: typeof obj.prompt === "string" && obj.prompt.trim() ? obj.prompt.trim() : undefined,
+      mode: obj.mode === "explore" || obj.mode === "worker" ? obj.mode : undefined,
     }
   } catch {
     return {}

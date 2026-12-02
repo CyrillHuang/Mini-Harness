@@ -7,6 +7,7 @@ import { Context } from "@deepseek-ai/cordis"
 import { installAgentRuntime } from "../agent/runtime.js"
 import { WorkspaceRegistry } from "../core/workspace.js"
 import { llmPlugin } from "../llm/service.js"
+import { buildUnifiedDiff } from "../tools/diff.js"
 import type { ApprovalRequest } from "../tools/permission.js"
 import { saveApprovalMode } from "../tools/permission-rules.js"
 import { TuiRenderer } from "../tui/renderer.js"
@@ -205,6 +206,71 @@ try {
   assert.ok(goodBatch.text.includes("+  const prefix = 'Hi $&'"))
   assert.ok(goodBatch.text.includes("+export const READY = true"))
   assert.ok(lastApprovalRequest?.previewDiff?.includes("Edited src-app.ts (+3 -2)"))
+
+  // 5b. Distant multi-edit (>1000 lines apart) must emit two compact hunks via Myers diff, NOT a bogus full-span rewrite
+  const largeFile = join(ws, "large-scene.html")
+  const largeLines = Array.from({ length: 1500 }, (_, i) => `const line_${i + 1} = ${i + 1}`)
+  await writeFile(largeFile, `${largeLines.join("\n")}\n`, "utf8")
+  const readLarge = await rctx.toolRegistry.execute(
+    { id: "r-large", name: "read", arguments: JSON.stringify({ path: "large-scene.html", offset: 1, limit: 10 }) },
+    { cwd: ws },
+  )
+  assert.equal(readLarge.isError, false)
+
+  const distantEdit = await rctx.toolRegistry.execute(
+    {
+      id: "distant-batch",
+      name: "edit",
+      arguments: JSON.stringify({
+        path: "large-scene.html",
+        edits: [
+          {
+            oldText: "const line_100 = 100",
+            newText: "const line_100 = 1000\nconst line_100b = 1001",
+          },
+          {
+            oldText: "const line_1300 = 1300",
+            newText: "const line_1300 = 13000",
+          },
+        ],
+      }),
+    },
+    { cwd: ws },
+  )
+  assert.equal(distantEdit.isError, false)
+  assert.ok(
+    distantEdit.text.includes("Edited large-scene.html (+3 -2)"),
+    `expected compact +3 -2 diff, got:\n${distantEdit.text.slice(0, 400)}`,
+  )
+  assert.equal(
+    (distantEdit.text.match(/^@@ /gm) ?? []).length,
+    2,
+    "distant multi-edit must produce two separate unified-diff hunks",
+  )
+  assert.ok(!distantEdit.text.includes("-const line_700 = 700"), "unchanged middle lines must not be marked removed")
+  assert.ok(!distantEdit.text.includes("+const line_700 = 700"), "unchanged middle lines must not be marked added")
+  assert.ok(lastApprovalRequest?.previewDiff?.includes("Edited large-scene.html (+3 -2)"))
+
+  // 5c. buildUnifiedDiff edge cases (identical, pure add, pure delete, >MAX_MYERS_EDIT_DISTANCE fallback)
+  const sameDiff = buildUnifiedDiff("a.txt", "x\ny\n", "x\ny\n")
+  assert.equal(sameDiff.added, 0)
+  assert.equal(sameDiff.removed, 0)
+  assert.equal(sameDiff.diffText, "")
+
+  const pureAdd = buildUnifiedDiff("new.txt", undefined, "a\nb\nc\n")
+  assert.equal(pureAdd.added, 3)
+  assert.equal(pureAdd.removed, 0)
+
+  const pureDelete = buildUnifiedDiff("gone.txt", "a\nb\n", "")
+  assert.equal(pureDelete.added, 0)
+  assert.equal(pureDelete.removed, 2)
+
+  const hugeOld = Array.from({ length: 1200 }, (_, i) => `old_${i}`).join("\n")
+  const hugeNew = Array.from({ length: 1200 }, (_, i) => `new_${i}`).join("\n")
+  const fallbackDiff = buildUnifiedDiff("huge.txt", hugeOld, hugeNew)
+  assert.equal(fallbackDiff.added, 1200)
+  assert.equal(fallbackDiff.removed, 1200)
+  assert.ok(fallbackDiff.omittedLines > 0)
 
   // 6. /undo interaction: if the only read of a file happened in an undone turn, next turn cannot blind-edit it
   const undoTarget = join(ws, "undo-read.ts")

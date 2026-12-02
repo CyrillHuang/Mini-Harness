@@ -12,6 +12,7 @@ import type { ApprovalService } from "../tools/approval.js"
 import type { Message } from "../types.js"
 import type {
   SessionLineage,
+  SubagentMode,
   SubagentResult,
   SubagentRun,
   SubagentSetup,
@@ -30,6 +31,9 @@ declare module "@deepseek-ai/cordis" {
   }
 }
 
+const DEFAULT_SUBAGENT_MAX_STEPS = 32
+const DEFAULT_SUBAGENT_EFFORT = "medium" as const
+
 export type SubagentServiceOptions = {
   maxDepth?: number
 }
@@ -37,6 +41,7 @@ export type SubagentServiceOptions = {
 export type SubagentStartOptions = {
   prompt: string
   name?: string
+  mode?: SubagentMode
   toolCallId?: string
   setup?: SubagentSetup
   signal?: AbortSignal
@@ -96,7 +101,8 @@ export class SubagentService extends Service {
       throw new Error(`subagent delegation exceeds max depth ${this.maxDepth}`)
     }
 
-    const childName = options.name?.trim() || "Subagent"
+    const mode: SubagentMode = options.mode ?? "worker"
+    const childName = options.name?.trim() || (mode === "explore" ? "Explorer" : "Subagent")
     const controller = new AbortController()
     let removeExternalAbort = () => {}
     if (options.signal) {
@@ -121,12 +127,20 @@ export class SubagentService extends Service {
     let removeControllerAbort = () => {}
     try {
       const isolated = isolateAgentRuntime(parent)
+      const subagentMaxSteps = parent.agent.options.maxSteps !== undefined
+        ? Math.min(parent.agent.options.maxSteps, DEFAULT_SUBAGENT_MAX_STEPS)
+        : DEFAULT_SUBAGENT_MAX_STEPS
       runtime = await installAgentRuntime(isolated, {
         ...parent.agent.options,
-        enableDelegation: lineage.delegationDepth < this.maxDepth,
+        maxSteps: subagentMaxSteps,
+        effort: DEFAULT_SUBAGENT_EFFORT,
+        enableDelegation: mode === "worker" && lineage.delegationDepth < this.maxDepth,
+        toolProfile: mode === "explore" ? "read-only" : "full",
       })
       const child = runtime.context
-      child.agent.forwardUndoTo(parentAgent)
+      if (mode === "worker") {
+        child.agent.forwardUndoTo(parentAgent)
+      }
 
       // 子 Agent 通过 parentApproval.ask 转发审批到父级 UI，
       // 既支持并发请求、不会重入，也不会在父会话重复写入 approval/decided。
@@ -217,6 +231,7 @@ export class SubagentService extends Service {
           childSessionId: session.sessionId,
           ...(options.toolCallId ? { toolCallId: options.toolCallId } : {}),
           name: session.sessionName,
+          mode,
           status,
           messages,
           pendingText: status === "running" ? pendingText : "",
@@ -410,6 +425,9 @@ function normalizeResult(
     childSessionId,
     finalText: result.finalText,
     stopReason: result.reason.kind,
+    ...(result.reason.kind === "completed" && result.reason.stepBudgetReached
+      ? { stepBudgetReached: true }
+      : {}),
     ...(result.reason.kind === "error" ? { error: result.reason.error } : {}),
     toolErrors,
   }

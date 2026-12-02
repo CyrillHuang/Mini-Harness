@@ -12,7 +12,8 @@ export type DiffSummary = Readonly<{
 }>
 
 const DEFAULT_CONTEXT_LINES = 3
-const MAX_LCS_LINES = 600
+const MAX_MYERS_EDIT_DISTANCE = 1000
+const MAX_MYERS_WORK = 2_000_000
 const DEFAULT_MAX_OUTPUT_LINES = 120
 
 /** 解析并校验单处或批量 edits 参数；返回错误信息或规范化后的操作列表。 */
@@ -290,15 +291,26 @@ function computeDiffOps(oldLines: readonly string[], newLines: readonly string[]
 
   if (midOld.length === 0 && midNew.length === 0) {
     // unchanged
-  } else if (midOld.length + midNew.length > MAX_LCS_LINES) {
-    for (let i = 0; i < midOld.length; i += 1) {
-      ops.push({ kind: "remove", line: midOld[i]!, oldLineNo: prefix + i + 1 })
-    }
+  } else if (midOld.length === 0) {
     for (let j = 0; j < midNew.length; j += 1) {
       ops.push({ kind: "add", line: midNew[j]!, newLineNo: prefix + j + 1 })
     }
+  } else if (midNew.length === 0) {
+    for (let i = 0; i < midOld.length; i += 1) {
+      ops.push({ kind: "remove", line: midOld[i]!, oldLineNo: prefix + i + 1 })
+    }
   } else {
-    ops.push(...computeLcsOps(midOld, midNew, prefix + 1, prefix + 1))
+    const myersOps = computeMyersOps(midOld, midNew, prefix + 1, prefix + 1)
+    if (myersOps) {
+      ops.push(...myersOps)
+    } else {
+      for (let i = 0; i < midOld.length; i += 1) {
+        ops.push({ kind: "remove", line: midOld[i]!, oldLineNo: prefix + i + 1 })
+      }
+      for (let j = 0; j < midNew.length; j += 1) {
+        ops.push({ kind: "add", line: midNew[j]!, newLineNo: prefix + j + 1 })
+      }
+    }
   }
 
   const suffixLen = oldLines.length - oldEnd
@@ -313,57 +325,133 @@ function computeDiffOps(oldLines: readonly string[], newLines: readonly string[]
   return ops
 }
 
-function computeLcsOps(
+/**
+ * Myers O((N + M) * D) 最小编辑距离 Diff：
+ * 即使一次编辑改动了大文件中相距上千行的多处片段，只要实际改动行数 D 在上限内，
+ * 仍能精确拆分出各自独立的 Hunk，不会退化成整段删除+整段新增。
+ */
+function computeMyersOps(
   a: readonly string[],
   b: readonly string[],
   oldBaseLine: number,
   newBaseLine: number,
-): DiffOp[] {
-  const m = a.length
-  const n = b.length
-  const cols = n + 1
-  const dp = new Uint16Array((m + 1) * cols)
+): DiffOp[] | undefined {
+  const n = a.length
+  const m = b.length
+  const maxD = Math.min(n + m, MAX_MYERS_EDIT_DISTANCE)
+  const trace: Int32Array[] = []
+  let work = 0
 
-  for (let i = m - 1; i >= 0; i -= 1) {
-    for (let j = n - 1; j >= 0; j -= 1) {
-      if (a[i] === b[j]) {
-        dp[i * cols + j] = (dp[(i + 1) * cols + (j + 1)] ?? 0) + 1
-      } else {
-        const down = dp[(i + 1) * cols + j] ?? 0
-        const right = dp[i * cols + (j + 1)] ?? 0
-        dp[i * cols + j] = down >= right ? down : right
+  let x0 = 0
+  while (x0 < n && x0 < m && a[x0] === b[x0]) {
+    x0 += 1
+  }
+  const v0 = new Int32Array(1)
+  v0[0] = x0
+  trace.push(v0)
+
+  let foundD = x0 === n && x0 === m ? 0 : -1
+
+  for (let d = 1; d <= maxD && foundD < 0; d += 1) {
+    const prev = trace[d - 1]!
+    const curr = new Int32Array(d + 1)
+    curr.fill(-1)
+
+    for (let idx = 0; idx <= d; idx += 1) {
+      work += 1
+      if (work > MAX_MYERS_WORK) return undefined
+
+      const k = -d + idx * 2
+      const pDown = idx < d ? prev[idx]! : -1
+      const canDown = pDown >= 0 && pDown - k <= m
+      const pRight = idx > 0 ? prev[idx - 1]! : -1
+      const canRight = pRight >= 0 && pRight < n
+
+      if (!canDown && !canRight) continue
+
+      let x = canDown && (!canRight || pDown >= pRight + 1) ? pDown : pRight + 1
+      let y = x - k
+
+      while (x < n && y < m && a[x] === b[y]) {
+        x += 1
+        y += 1
+        work += 1
+        if (work > MAX_MYERS_WORK) return undefined
+      }
+
+      curr[idx] = x
+      if (x === n && y === m) {
+        foundD = d
+        break
       }
     }
+
+    trace.push(curr)
   }
 
-  const ops: DiffOp[] = []
-  let i = 0
-  let j = 0
-  while (i < m && j < n) {
-    if (a[i] === b[j]) {
-      ops.push({
+  if (foundD < 0) return undefined
+
+  const revOps: DiffOp[] = []
+  let x = n
+  let y = m
+
+  for (let d = foundD; d >= 1; d -= 1) {
+    const k = x - y
+    const idx = (k + d) >> 1
+    const prev = trace[d - 1]!
+
+    const pDown = idx < d ? prev[idx]! : -1
+    const canDown = pDown >= 0 && pDown - k <= m
+    const pRight = idx > 0 ? prev[idx - 1]! : -1
+    const canRight = pRight >= 0 && pRight < n
+
+    const moveDown = canDown && (!canRight || pDown >= pRight + 1)
+    const prevX = moveDown ? pDown : pRight
+    const prevK = moveDown ? k + 1 : k - 1
+    const prevY = prevX - prevK
+    const midX = moveDown ? prevX : prevX + 1
+    const midY = moveDown ? prevY + 1 : prevY
+
+    while (x > midX && y > midY) {
+      x -= 1
+      y -= 1
+      revOps.push({
         kind: "equal",
-        line: a[i]!,
-        oldLineNo: oldBaseLine + i,
-        newLineNo: newBaseLine + j,
+        line: a[x]!,
+        oldLineNo: oldBaseLine + x,
+        newLineNo: newBaseLine + y,
       })
-      i += 1
-      j += 1
-    } else if ((dp[(i + 1) * cols + j] ?? 0) >= (dp[i * cols + (j + 1)] ?? 0)) {
-      ops.push({ kind: "remove", line: a[i]!, oldLineNo: oldBaseLine + i })
-      i += 1
-    } else {
-      ops.push({ kind: "add", line: b[j]!, newLineNo: newBaseLine + j })
-      j += 1
     }
+
+    if (moveDown) {
+      revOps.push({
+        kind: "add",
+        line: b[prevY]!,
+        newLineNo: newBaseLine + prevY,
+      })
+    } else {
+      revOps.push({
+        kind: "remove",
+        line: a[prevX]!,
+        oldLineNo: oldBaseLine + prevX,
+      })
+    }
+
+    x = prevX
+    y = prevY
   }
-  while (i < m) {
-    ops.push({ kind: "remove", line: a[i]!, oldLineNo: oldBaseLine + i })
-    i += 1
+
+  while (x > 0 && y > 0) {
+    x -= 1
+    y -= 1
+    revOps.push({
+      kind: "equal",
+      line: a[x]!,
+      oldLineNo: oldBaseLine + x,
+      newLineNo: newBaseLine + y,
+    })
   }
-  while (j < n) {
-    ops.push({ kind: "add", line: b[j]!, newLineNo: newBaseLine + j })
-    j += 1
-  }
-  return ops
+
+  revOps.reverse()
+  return revOps
 }

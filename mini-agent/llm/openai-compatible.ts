@@ -7,7 +7,7 @@ import {
   type LlmErrorCode,
   type LlmRequestError,
 } from "./errors.js"
-import type { LlmAdapter } from "./service.js"
+import type { LlmAdapter, ReasoningEffort } from "./service.js"
 import { parseSse } from "./sse.js"
 
 /** 保留供应商的协议字段，工具参数仍可能是不完整的片段。 */
@@ -374,7 +374,7 @@ export function toOpenAICompatibleDelta(chunk: OpenAIChunk): LlmDelta | undefine
   return Object.keys(delta).length > 0 ? delta : undefined
 }
 
-export type ReasoningEffort = "off" | "low" | "high" | "max"
+export type { ReasoningEffort }
 
 export type OpenAIProviderConfig = {
   provider: string
@@ -409,7 +409,9 @@ export function createOpenAICompatibleAdapter(
     ? readPositiveIntEnv(rawContextWindow, 0) || undefined
     : undefined
   const effort: ReasoningEffort = config.effort ?? "high"
-  const extraBody = config.extraBody?.(effort) ?? {}
+  const defaultExtraBody = config.extraBody?.(effort) ?? {}
+  const resolveExtraBody = (override?: ReasoningEffort) =>
+    override !== undefined ? (config.extraBody?.(override) ?? {}) : defaultExtraBody
   const maxRetries = config.maxRetries ?? 2
   const baseDelayMs = config.baseRetryDelayMs ?? 400
   const connection: OpenAIConnection = {
@@ -421,10 +423,10 @@ export function createOpenAICompatibleAdapter(
   return {
     model,
     ...(contextWindow === undefined ? {} : { contextWindow }),
-    call(messages, tools, signal, system) {
+    call(messages, tools, signal, system, callOptions) {
       const request = {
         ...createOpenAICompatibleRequest(model, messages, tools, system),
-        ...extraBody,
+        ...resolveExtraBody(callOptions?.effort),
       }
       return withRetry(
         () => callOpenAICompatibleModel(connection, request, signal),
@@ -433,10 +435,10 @@ export function createOpenAICompatibleAdapter(
         signal,
       )
     },
-    async *stream(messages, tools, signal, system) {
+    async *stream(messages, tools, signal, system, callOptions) {
       const request = {
         ...createOpenAICompatibleRequest(model, messages, tools, system),
-        ...extraBody,
+        ...resolveExtraBody(callOptions?.effort),
       }
       let attempt = 0
       while (true) {

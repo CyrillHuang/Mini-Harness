@@ -116,9 +116,19 @@ export class TuiPlugin extends Service {
         ctx.on("agent/turn-end", ({ reason }) => {
           if (!this.interactive) return
           this.state.setCompacting(undefined)
+          const remainingSteers = this.state.drainQueuedSteers()
+          if (reason.kind === "aborted" && remainingSteers.length > 0 && !this.state.input.trim()) {
+            this.state.setInput(remainingSteers.join("\n"))
+          }
           this.syncState()
           this.state.focusedToolId = this.state.latestToolOrExpandableId()
           this.state.finish(reason)
+          this.renderer.render(this.state)
+        }),
+        ctx.on("agent/steer-applied", ({ texts }) => {
+          if (!this.interactive) return
+          this.state.consumeSteers(texts)
+          this.syncState()
           this.renderer.render(this.state)
         }),
         ctx.on("agent/compaction-start", ({ trigger }) => {
@@ -374,7 +384,7 @@ export class TuiPlugin extends Service {
         const pasted = pasteBuffer
         pasteBuffer = ""
         pasteSawCr = false
-        if (pasted && !this.state.running && this.approvalQueue.length === 0) {
+        if (pasted && !this.compactAbort && this.approvalQueue.length === 0) {
           this.state.insert(pasted)
           this.renderer.render(this.state)
         }
@@ -523,10 +533,26 @@ export class TuiPlugin extends Service {
       else if (key.name === "backspace") this.state.backspace()
       else if (key.name === "delete") this.state.delete()
       else if (isNewlineKey(key)) {
-        if (!this.state.running) this.state.insert("\n")
+        if (!this.compactAbort) this.state.insert("\n")
       } else if (key.name === "return") {
-        if (this.state.scrollOffset > 0) this.state.scrollToBottom()
-        if (!this.state.running) {
+        if (this.state.running) {
+          if (!this.compactAbort) {
+            const candidate = this.state.input.trim()
+            if (candidate.length > 0) {
+              const isSlash = candidate === "/exit"
+                || (candidate.startsWith("/") && Boolean(findSlashCommand(parseSlashCommand(candidate).name)))
+              if (!isSlash) {
+                const steerText = this.state.clearInput().trim()
+                this.state.scrollToBottom()
+                this.state.enqueueSteer(steerText)
+                this.ctx.agent.steer(steerText)
+              }
+            } else if (this.state.scrollOffset > 0) {
+              this.state.scrollToBottom()
+            }
+          }
+        } else {
+          if (this.state.scrollOffset > 0) this.state.scrollToBottom()
           const command = this.state.clearInput().trim()
           if (command === "/exit") interactionStop.abort()
           else if (command.startsWith("/")) void this.handleSlashCommand(command)
@@ -1145,7 +1171,7 @@ export class TuiPlugin extends Service {
     if (arg) {
       const normalized = arg.trim().toLowerCase()
       if (!isReasoningEffort(normalized)) {
-        this.state.setNotice(`Unsupported effort: ${arg}\nSupported levels: off, low, high, max`)
+        this.state.setNotice(`Unsupported effort: ${arg}\nSupported levels: off, low, medium, high, max`)
         this.renderer.render(this.state)
         return
       }
