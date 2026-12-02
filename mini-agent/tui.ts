@@ -106,6 +106,7 @@ export class TuiPlugin extends Service {
           if (!this.interactive) return
           this.state.setCompacting(undefined)
           this.syncState()
+          this.state.focusedToolId = this.state.latestToolOrExpandableId()
           this.state.finish(reason)
           this.renderer.render(this.state)
         }),
@@ -431,6 +432,7 @@ export class TuiPlugin extends Service {
               return
             }
             this.state.clearInput()
+            if (this.state.scrollOffset > 0) this.state.scrollToBottom()
             if (picked.name === "/exit") {
               interactionStop.abort()
               return
@@ -456,6 +458,7 @@ export class TuiPlugin extends Service {
       else if (isNewlineKey(key)) {
         if (!this.state.running) this.state.insert("\n")
       } else if (key.name === "return") {
+        if (this.state.scrollOffset > 0) this.state.scrollToBottom()
         if (!this.state.running) {
           const command = this.state.clearInput().trim()
           if (command === "/exit") interactionStop.abort()
@@ -625,6 +628,7 @@ export class TuiPlugin extends Service {
       ? (direction > 0 ? 0 : ids.length - 1)
       : (current + direction + ids.length) % ids.length
     this.state.focusedToolId = ids[index]
+    this.state.revealFocus = true
     this.renderer.render(this.state)
   }
 
@@ -636,6 +640,7 @@ export class TuiPlugin extends Service {
     if (!targetId) return
     this.state.focusedToolId = targetId
     this.state.toggleTool(targetId)
+    this.state.revealFocus = true
     this.renderer.render(this.state)
     const call = this.toolCalls().find((item) => item.id === targetId)
     if (call) void this.loadSubagentTraceIfNeeded(call)

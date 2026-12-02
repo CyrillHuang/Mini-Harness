@@ -39,6 +39,7 @@ export class TuiState {
   approvalQueueSize = 0
   approvalInput = ""
   focusedToolId?: string
+  revealFocus = false
   readonly approvalDecisions = new Map<string, ApprovalOutcome>()
   readonly expandedTools = new Set<string>()
   readonly startedToolIds = new Set<string>()
@@ -71,6 +72,7 @@ export class TuiState {
     this.approvalQueueSize = 0
     this.approvalInput = ""
     this.focusedToolId = undefined
+    this.revealFocus = false
     this.approvalDecisions.clear()
     this.expandedTools.clear()
     this.startedToolIds.clear()
@@ -102,6 +104,7 @@ export class TuiState {
     this.approvalQueueSize = 0
     this.approvalInput = ""
     this.focusedToolId = undefined
+    this.revealFocus = false
     this.scrollOffset = 0
   }
 
@@ -292,8 +295,19 @@ export class TuiState {
     }
     const focusableIds = this.expandableIds()
     if (!this.focusedToolId || !focusableIds.includes(this.focusedToolId)) {
-      this.focusedToolId = focusableIds.at(-1)
+      this.focusedToolId = this.latestToolOrExpandableId()
     }
+  }
+
+  /** 返回最近一个工具调用 ID；若当前历史无工具调用，则回退到最后一个可展开项。 */
+  latestToolOrExpandableId(): string | undefined {
+    for (let i = this.history.length - 1; i >= 0; i -= 1) {
+      const item = this.history[i]
+      if (item?.kind === "message" && item.message.role === "assistant" && item.message.toolCalls?.length) {
+        return item.message.toolCalls.at(-1)?.id
+      }
+    }
+    return this.expandableIds().at(-1)
   }
 
   /** 兼容测试与无 SessionHistory 场景：按传入消息列表包装为历史条目，entries 仅用于辅助元数据。 */

@@ -530,4 +530,70 @@ const expanded1Idx = chronoFrame.indexOf("First compaction summary")
 assert.ok(expanded1Idx > beforeIdx && expanded1Idx < chronoFrame.indexOf("Step after compaction 1"), "expanding compaction-1 should show only summary #1 in place")
 assert.ok(!chronoFrame.includes("Second cumulative summary"), "compaction-2 should remain collapsed independently")
 
+// 13. Composer hint bar, latest-tool default focus, and viewport follow on focus movement
+const focusState = new TuiState()
+const fillerLines = Array.from({ length: 18 }, (_, i) => `Filler line ${i + 1}`).join("\n")
+focusState.sync([
+  { role: "user", text: "First task" },
+  {
+    role: "assistant",
+    text: "",
+    toolCalls: [{ id: "tool-top", name: "read", arguments: JSON.stringify({ path: "top.ts" }) }],
+  },
+  { role: "tool", toolCallId: "tool-top", text: "top content", isError: false },
+  { role: "assistant", text: fillerLines },
+  { role: "user", text: "Second task" },
+  {
+    role: "assistant",
+    text: "",
+    toolCalls: [{ id: "tool-bottom", name: "read", arguments: JSON.stringify({ path: "bottom.ts" }) }],
+  },
+  { role: "tool", toolCallId: "tool-bottom", text: "bottom content", isError: false },
+  { role: "assistant", text: "All done.", reasoning: "final wrap-up thinking" },
+])
+
+// Default focus selects the most recent tool call even when followed by final reasoning
+assert.equal(focusState.focusedToolId, "tool-bottom", "default focus should pick latest tool over trailing thinking")
+assert.equal(focusState.latestToolOrExpandableId(), "tool-bottom")
+
+let focusFrame = ""
+const focusRenderer = new TuiRenderer((chunk) => { focusFrame = chunk }, createTuiTheme(false), () => 14, () => 100)
+focusRenderer.render(focusState)
+assert.ok(focusFrame.includes("Tab/Shift+Tab focus"), "composer bar should show Tab/Shift+Tab hint")
+assert.ok(!focusFrame.includes("Shift+Enter"), "composer bar should omit Shift+Enter hint")
+assert.ok(!focusFrame.includes("Enter to bottom"), "scroll-to-bottom hint should stay hidden at bottom")
+assert.ok(focusFrame.includes("bottom.ts"), "bottom tool should be visible initially")
+assert.ok(!focusFrame.includes("top.ts"), "top tool should start off-screen above viewport")
+
+// Moving focus up to off-screen tool-top scrolls viewport to reveal it and shows Enter-to-bottom hint
+focusState.focusedToolId = "tool-top"
+focusState.revealFocus = true
+focusRenderer.render(focusState)
+assert.equal(focusState.revealFocus, false, "revealFocus flag should be consumed on render")
+assert.ok(focusFrame.includes("top.ts"), "viewport should scroll up to follow focus to top tool")
+assert.ok(focusState.scrollOffset > 0)
+assert.ok(focusFrame.includes("↓ Enter to bottom"), "scrolled-up idle frame should show Enter-to-bottom hint")
+
+// While running and scrolled up, running hint bar should include Enter bottom
+focusState.running = true
+focusRenderer.render(focusState)
+assert.ok(focusFrame.includes("Enter bottom"), "scrolled-up running frame should show Enter bottom hint")
+focusState.running = false
+
+// Manual scrolling back to bottom hides the Enter-to-bottom hint and does not yank viewport back
+focusState.scrollOffset = 0
+focusRenderer.render(focusState)
+assert.ok(!focusFrame.includes("Enter to bottom"), "returning to bottom should hide Enter-to-bottom hint")
+assert.ok(focusFrame.includes("bottom.ts"), "manual scroll to bottom should stay at bottom")
+assert.ok(!focusFrame.includes("top.ts"), "manual scroll should not snap back to focused top tool")
+
+// Moving focus back down to tool-bottom after scrolling to top scrolls viewport down to reveal it
+focusState.scrollToTop()
+focusRenderer.render(focusState)
+assert.ok(focusFrame.includes("top.ts"))
+focusState.focusedToolId = "tool-bottom"
+focusState.revealFocus = true
+focusRenderer.render(focusState)
+assert.ok(focusFrame.includes("bottom.ts"), "viewport should scroll down to follow focus to bottom tool")
+
 console.log("tui terminal and state acceptance passed")
