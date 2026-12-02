@@ -41,9 +41,39 @@ const summaryRequest = createOpenAICompatibleRequest(
   "test-model",
   [{ role: "user", text: "summarize this" }],
   [],
+  "",
+  "none",
 )
 if ("tools" in summaryRequest || "tool_choice" in summaryRequest) {
   throw new Error("requests without tools must omit tool fields")
+}
+
+const sampleTool = {
+  type: "function" as const,
+  function: {
+    name: "read",
+    description: "Read file",
+    parameters: { type: "object", properties: {} },
+  },
+}
+const autoToolRequest = createOpenAICompatibleRequest(
+  "test-model",
+  [{ role: "user", text: "inspect" }],
+  [sampleTool],
+  "sys",
+)
+if (autoToolRequest.tool_choice !== "auto" || autoToolRequest.tools?.length !== 1) {
+  throw new Error("requests with tools must default tool_choice to auto")
+}
+const noneToolRequest = createOpenAICompatibleRequest(
+  "test-model",
+  [{ role: "user", text: "wrap up" }],
+  [sampleTool],
+  "sys",
+  "none",
+)
+if (noneToolRequest.tool_choice !== "none" || noneToolRequest.tools?.length !== 1) {
+  throw new Error("wrap-up request must preserve tools while setting tool_choice to none")
 }
 
 let malformedRejected = false

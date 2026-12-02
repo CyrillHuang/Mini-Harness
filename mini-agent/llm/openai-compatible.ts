@@ -7,7 +7,7 @@ import {
   type LlmErrorCode,
   type LlmRequestError,
 } from "./errors.js"
-import type { LlmAdapter, ReasoningEffort } from "./service.js"
+import type { LlmAdapter, LlmToolChoice, ReasoningEffort } from "./service.js"
 import { parseSse } from "./sse.js"
 
 /** 保留供应商的协议字段，工具参数仍可能是不完整的片段。 */
@@ -95,6 +95,7 @@ export function createOpenAICompatibleRequest(
   messages: Message[],
   tools: ToolSchema[],
   system = "",
+  toolChoice?: LlmToolChoice,
 ) {
   // 找到当前轮次的最后一条 user 消息：
   // - 该 user 之后的 assistant 消息（本轮工具调用循环）必须带回 reasoning_content（DeepSeek 思考模式要求）
@@ -118,7 +119,7 @@ export function createOpenAICompatibleRequest(
     ...(tools.length > 0
       ? {
           tools,
-          tool_choice: "auto" as const,
+          tool_choice: toolChoice ?? ("auto" as const),
         }
       : {}),
     stream: false,
@@ -425,7 +426,7 @@ export function createOpenAICompatibleAdapter(
     ...(contextWindow === undefined ? {} : { contextWindow }),
     call(messages, tools, signal, system, callOptions) {
       const request = {
-        ...createOpenAICompatibleRequest(model, messages, tools, system),
+        ...createOpenAICompatibleRequest(model, messages, tools, system, callOptions?.toolChoice),
         ...resolveExtraBody(callOptions?.effort),
       }
       return withRetry(
@@ -437,7 +438,7 @@ export function createOpenAICompatibleAdapter(
     },
     async *stream(messages, tools, signal, system, callOptions) {
       const request = {
-        ...createOpenAICompatibleRequest(model, messages, tools, system),
+        ...createOpenAICompatibleRequest(model, messages, tools, system, callOptions?.toolChoice),
         ...resolveExtraBody(callOptions?.effort),
       }
       let attempt = 0

@@ -3,8 +3,11 @@ import type { AssistantReply, LlmDelta, Message, ToolSchema } from "../types.js"
 
 export type ReasoningEffort = "off" | "low" | "medium" | "high" | "max"
 
+export type LlmToolChoice = "auto" | "none"
+
 export type LlmCallOptions = {
   effort?: ReasoningEffort
+  toolChoice?: LlmToolChoice
 }
 
 export type LlmAdapter = {

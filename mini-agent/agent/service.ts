@@ -202,6 +202,11 @@ Note: this excerpt may cover only earlier history while newer messages remain in
 Do not answer the user, call tools, or invent facts.
 Return only a concise summary that can be used as context.`
 
+const STEP_BUDGET_WRAPUP_MESSAGE: UserMessage = Object.freeze({
+  role: "user",
+  text: "[Step budget reached] Do not call any more tools. Synthesize and return the best possible final answer or status report based strictly on the evidence and progress gathered so far.",
+})
+
 export class AgentPlugin extends Service {
   static inject = ["llm", "toolRegistry", "prompt", "sessions"]
 
@@ -570,10 +575,12 @@ export class AgentPlugin extends Service {
     this.phase.abort.signal.throwIfAborted()
 
     const assembly = this.context.prompt.assemble()
-    const tools = allowTools ? assembly.tools : []
-    const system = allowTools
-      ? assembly.system
-      : `${assembly.system}\n\n[Step budget reached] Do not call any more tools. Synthesize and return the best possible final answer or status report based strictly on the evidence and progress gathered so far.`
+    // 步数耗尽收尾步也保持 system 与 tools 原样不变：
+    // 1) 保留前缀缓存（system + tools schema 不变），同时保持供应商的工具解析器开启以避免裸吐原始调用标签
+    // 2) 通过 tool_choice="none" + 尾部临时 user 提示（不落盘到 Session）强制纯文本汇总
+    const tools = assembly.tools
+    const system = assembly.system
+    const trailingMessages: readonly UserMessage[] = allowTools ? [] : [STEP_BUDGET_WRAPUP_MESSAGE]
     const envelope = this.requestEnvelope(system, tools)
     const messages = await this.prepareMessages(system, tools)
     const { reply, sentMessages } = await this.requestReply(
@@ -582,6 +589,10 @@ export class AgentPlugin extends Service {
       system,
       turn,
       step,
+      {
+        ...(allowTools ? {} : { toolChoice: "none" }),
+        trailingMessages,
+      },
     )
     this.phase.abort.signal.throwIfAborted()
 
@@ -763,16 +774,28 @@ export class AgentPlugin extends Service {
     system: string,
     turn: number,
     step: number,
+    options: {
+      toolChoice?: LlmCallOptions["toolChoice"]
+      trailingMessages?: readonly UserMessage[]
+    } = {},
   ): Promise<{ reply: AssistantReply; sentMessages: Message[] }> {
     if (this.phase.kind !== "running") {
       throw new Error("agent request requires a running phase")
     }
 
-    let messages = initialMessages
+    const trailing = options.trailingMessages ?? []
+    const withTrailing = (base: Message[]): Message[] =>
+      trailing.length > 0 ? [...base, ...trailing] : base
+
+    let messages = withTrailing(initialMessages)
     let retryCount = 0
-    const callOptions: LlmCallOptions | undefined = this.options.effort
-      ? { effort: this.options.effort }
-      : undefined
+    const callOptions: LlmCallOptions | undefined =
+      this.options.effort !== undefined || options.toolChoice !== undefined
+        ? {
+            ...(this.options.effort !== undefined ? { effort: this.options.effort } : {}),
+            ...(options.toolChoice !== undefined ? { toolChoice: options.toolChoice } : {}),
+          }
+        : undefined
     while (true) {
       try {
         const reply = this.context.llm.supportsStream(this.options.provider)
@@ -812,7 +835,7 @@ export class AgentPlugin extends Service {
         this.phase.abort.signal.throwIfAborted()
         if (action?.kind !== "retry") throw normalizeLlmError(error)
         retryCount += 1
-        messages = this.session.messages()
+        messages = withTrailing(this.session.messages())
       }
     }
   }
@@ -1073,7 +1096,7 @@ export class AgentPlugin extends Service {
       }
 
       if (!finished) {
-        // 步数耗尽时不直接抛错丢弃进展：补 1 步禁用工具（tools: []）强制基于已有信息汇总收尾。
+        // 步数耗尽时不直接抛错丢弃进展：补 1 步（tool_choice="none" + 尾部临时 user 提示）强制基于已有信息汇总收尾。
         phase.abort.signal.throwIfAborted()
         const wrapUpStep = phase.step + 1
         phase.step = wrapUpStep

@@ -349,20 +349,28 @@ try {
   }
 
   {
-    // 3b. maxSteps tool-free wrap-up: instead of throwing, runs 1 final step with tools=[]
+    // 3b. maxSteps wrap-up: keeps system & tools unchanged for prefix cache, passes toolChoice="none",
+    //     and appends an ephemeral trailing user wrap-up prompt (never persisted to Session)
     const ctx = new Context()
     await ctx.plugin(WorkspaceRegistry)
     await ctx.plugin(llmPlugin)
 
     let callIndex = 0
+    let normalToolsCount = -1
+    let normalSystemPrompt = ""
     let wrapUpToolsCount = -1
     let wrapUpSystemPrompt = ""
+    let wrapUpToolChoice: string | undefined
+    let wrapUpTrailingMessage: Message | undefined
     ctx.llm.registerAdapter("wrapup-test", {
       model: "mock-model",
-      async call(_messages, tools, _signal, system): Promise<AssistantReply> {
+      async call(messages, tools, _signal, system, callOptions): Promise<AssistantReply> {
         callIndex += 1
         if (callIndex <= 2) {
           assert.ok(tools.length > 0, `step ${callIndex} should have tools available`)
+          assert.equal(callOptions?.toolChoice, undefined)
+          normalToolsCount = tools.length
+          normalSystemPrompt = system ?? ""
           return {
             role: "assistant",
             text: "",
@@ -372,6 +380,8 @@ try {
         }
         wrapUpToolsCount = tools.length
         wrapUpSystemPrompt = system ?? ""
+        wrapUpToolChoice = callOptions?.toolChoice
+        wrapUpTrailingMessage = messages.at(-1)
         return {
           role: "assistant",
           text: "Synthesized wrap-up answer from collected facts.",
@@ -386,14 +396,30 @@ try {
     rctx.sessions.select(session.sessionId)
 
     const result = await rctx.agent.run({ userText: "Inspect workspace" })
-    assert.equal(result.reason.kind, "completed", "hitting maxSteps must complete via tool-free wrap-up")
+    assert.equal(result.reason.kind, "completed", "hitting maxSteps must complete via wrap-up")
     assert.equal(
       result.reason.kind === "completed" ? result.reason.stepBudgetReached : undefined,
       true,
       "wrap-up completion must explicitly flag stepBudgetReached",
     )
-    assert.equal(wrapUpToolsCount, 0, "wrap-up step must disable all tools")
-    assert.ok(wrapUpSystemPrompt.includes("[Step budget reached]"), "wrap-up step must instruct model to synthesize")
+    assert.equal(wrapUpToolsCount, normalToolsCount, "wrap-up step must preserve tools array for prefix cache")
+    assert.equal(wrapUpSystemPrompt, normalSystemPrompt, "wrap-up step must keep system prompt unchanged")
+    assert.equal(wrapUpToolChoice, "none", "wrap-up step must pass toolChoice='none'")
+    assert.equal(wrapUpTrailingMessage?.role, "user", "wrap-up instruction must be appended as trailing user message")
+    assert.ok(
+      wrapUpTrailingMessage?.text.includes("[Step budget reached]"),
+      "trailing user message must instruct model to synthesize",
+    )
+    assert.ok(
+      !session.entries().some(
+        (entry) => entry.type === "user/message" && entry.data.text.includes("[Step budget reached]"),
+      ),
+      "ephemeral wrap-up prompt must not be persisted into session entries",
+    )
+    assert.ok(
+      !session.messages().some((m) => m.text.includes("[Step budget reached]")),
+      "ephemeral wrap-up prompt must not appear in session surface messages",
+    )
     assert.equal(result.finalText, "Synthesized wrap-up answer from collected facts.")
 
     await runtime.dispose()
@@ -411,7 +437,7 @@ try {
     let childCall = 0
     ctx.llm.registerAdapter("delegate-semantics-test", {
       model: "mock-model",
-      async call(_messages, tools): Promise<AssistantReply> {
+      async call(_messages, _tools, _signal, _system, callOptions): Promise<AssistantReply> {
         childCall += 1
         // First delegate: 1 ENOENT read then clean summary
         if (childCall === 1) {
@@ -425,8 +451,8 @@ try {
         if (childCall === 2) {
           return { role: "assistant", text: "Explored repo cleanly despite missing file.", finishReason: "stop" }
         }
-        // Second delegate (maxSteps=1): loops until tool-free wrap-up
-        if (tools.length > 0) {
+        // Second delegate (maxSteps=2): loops until toolChoice="none" wrap-up
+        if (callOptions?.toolChoice !== "none") {
           return {
             role: "assistant",
             text: "",
