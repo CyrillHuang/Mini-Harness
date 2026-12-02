@@ -24,8 +24,13 @@ export type TokenMeasureOptions = Readonly<{
   includeActiveReasoning?: boolean
 }>
 
+export type TokenEstimateOptions = Readonly<{
+  /** 是否把 assistant.reasoning 计入单条消息体积。 */
+  includeReasoning?: boolean
+}>
+
 export type TokenMeter = {
-  estimate(message: Message): number
+  estimate(message: Message, options?: TokenEstimateOptions): number
   measure(messages: readonly Message[], envelope?: RequestEnvelope): number
 }
 
@@ -49,12 +54,15 @@ export function createTokenMeter(
   validateMeterOptions(charsPerToken, blockOverhead, roleOverhead)
 
   return {
-    estimate(message) {
-      return (
+    estimate(message, options) {
+      const baseTokens =
         estimateTextTokens(messageContent(message), charsPerToken) +
         blockOverhead +
         roleOverhead
-      )
+      if (options?.includeReasoning && message.role === "assistant" && message.reasoning) {
+        return baseTokens + estimateTextTokens(message.reasoning, charsPerToken)
+      }
+      return baseTokens
     },
     measure(messages, envelope) {
       const messageTokens = messages.reduce(
