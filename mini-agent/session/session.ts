@@ -10,6 +10,10 @@ import { errorMessage, isSessionLineage } from "../core/utils.js"
 import type { ApprovalOutcome } from "../tools/permission.js"
 import type { SessionStore } from "./store.js"
 import {
+  deriveSessionHistory,
+  type SessionHistoryItem,
+} from "./history.js"
+import {
   activeLogEntries,
   deriveMessages,
   deriveSurfaceEntries,
@@ -534,9 +538,14 @@ export class Session {
     )
   }
 
-  /** 返回当前会话可用于模型请求的消息。 */
+  /** 返回当前会话可用于模型请求的消息（Layer 2：应用压缩替换后的模型上下文视图）。 */
   messages(): Message[] {
     return deriveMessages(this.log)
+  }
+
+  /** 返回当前会话用于界面展示的完整历史（Layer 3：保留被压缩旧消息，按触发点插入压缩摘要）。 */
+  history(): SessionHistoryItem[] {
+    return deriveSessionHistory(this.log)
   }
 
   /** 校验当前 surface 上工具调用和结果的配对状态。 */

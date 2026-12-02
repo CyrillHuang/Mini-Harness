@@ -9,7 +9,7 @@ import { createTokenMeter } from "./session/token-meter.js"
 import { SLASH_COMMANDS, findSlashCommand, parseSlashCommand } from "./tui/commands.js"
 import { ProviderPicker } from "./tui/provider-picker.js"
 import { ResumePicker } from "./tui/resume-picker.js"
-import { TuiRenderer } from "./tui/renderer.js"
+import { formatTokenCount, TuiRenderer } from "./tui/renderer.js"
 import { TuiState } from "./tui/state.js"
 import {
   CsiReassembler,
@@ -37,7 +37,7 @@ import {
   suggestAllowRule,
 } from "./tools/permission-rules.js"
 import { isSandboxMode, probeSandbox } from "./tools/sandbox.js"
-import type { ToolCall } from "./types.js"
+import type { ToolCall, ToolResult } from "./types.js"
 
 declare module "@deepseek-ai/cordis" {
   interface Context {
@@ -104,8 +104,30 @@ export class TuiPlugin extends Service {
         }),
         ctx.on("agent/turn-end", ({ reason }) => {
           if (!this.interactive) return
+          this.state.setCompacting(undefined)
           this.syncState()
           this.state.finish(reason)
+          this.renderer.render(this.state)
+        }),
+        ctx.on("agent/compaction-start", ({ trigger }) => {
+          if (!this.interactive) return
+          const label = trigger === "manual"
+            ? "Compacting context..."
+            : trigger === "context-overflow"
+              ? "Context overflow — auto-compacting..."
+              : "Auto-compacting context..."
+          this.state.setCompacting(label)
+          this.renderer.render(this.state)
+        }),
+        ctx.on("agent/compaction-end", ({ trigger, beforeTokens, afterTokens, error }) => {
+          if (!this.interactive) return
+          this.state.setCompacting(undefined)
+          this.syncState()
+          if (trigger !== "manual" && !error && afterTokens !== undefined) {
+            this.state.setNotice(
+              `Auto-compacted context (${formatTokenCount(beforeTokens)} -> ~${formatTokenCount(afterTokens)} tokens).`,
+            )
+          }
           this.renderer.render(this.state)
         }),
         ctx.on("agent/assistant-delta", (delta) => {
@@ -134,12 +156,12 @@ export class TuiPlugin extends Service {
           if (!messages.some((message) => message.role === "assistant"
             && message.toolCalls?.some((tool) => tool.id === call.id))) return
           // 此事件早于 tool/result 入账，先展示已返回的工具结果。
-          this.syncState([...messages, {
+          this.syncState({
             role: "tool",
             toolCallId: call.id,
             text: result.text,
             isError: result.isError,
-          }])
+          })
           this.renderer.render(this.state)
         }),
         ctx.on("approval/request", (request, next) =>
@@ -563,9 +585,20 @@ export class TuiPlugin extends Service {
     return this.ctx.agent.session.messages()
   }
 
-  private syncState(messages = this.currentMessages()): void {
-    this.state.sync(messages, this.ctx.agent.session.activeEntries())
-    this.refreshContextUsage(messages)
+  private syncState(pendingToolResult?: ToolResult): void {
+    const session = this.ctx.agent.session
+    const entries = session.activeEntries()
+    // Layer 3：会话区展示使用独立的 SessionHistory（保留被压缩的旧历史）。
+    const history = pendingToolResult
+      ? [...session.history(), { kind: "message" as const, message: pendingToolResult }]
+      : session.history()
+    this.state.syncHistory(history, entries)
+
+    // Layer 2：上下文进度条严格对齐模型实际可见的 Session.messages()。
+    const modelMessages = pendingToolResult
+      ? [...session.messages(), pendingToolResult]
+      : session.messages()
+    this.refreshContextUsage(modelMessages)
   }
 
   private refreshContextUsage(messages?: ReturnType<TuiPlugin["currentMessages"]>): void {
@@ -676,9 +709,12 @@ export class TuiPlugin extends Service {
         return entry.data.childSessionId
       }
     }
-    const resultMsg = this.currentMessages().find(
-      (msg) => msg.role === "tool" && msg.toolCallId === toolCallId,
+    const resultItem = this.state.history.find(
+      (item) => item.kind === "message"
+        && item.message.role === "tool"
+        && item.message.toolCallId === toolCallId,
     )
+    const resultMsg = resultItem?.kind === "message" ? resultItem.message : undefined
     if (resultMsg?.role === "tool") {
       try {
         const parsed = JSON.parse(resultMsg.text) as Record<string, unknown>
@@ -693,8 +729,10 @@ export class TuiPlugin extends Service {
   }
 
   private toolCalls() {
-    return this.state.messages.flatMap((message) =>
-      message.role === "assistant" ? message.toolCalls ?? [] : [],
+    return this.state.history.flatMap((item) =>
+      item.kind === "message" && item.message.role === "assistant"
+        ? item.message.toolCalls ?? []
+        : [],
     )
   }
 
@@ -751,7 +789,7 @@ export class TuiPlugin extends Service {
         `Approval:   ${loadApprovalMode()}`,
         `Sandbox:    ${sandboxSummary}`,
         `Context:    ${ctxPrefix}${ctxUsage.usedTokens} / ${ctxUsage.contextWindow} tokens (${ctxPct}%${cacheInfo})`,
-        `History:    ${session.messages().length} visible messages / ${session.entries().length} log entries`,
+        `History:    ${session.history().length} history items / ${session.messages().length} model messages / ${session.entries().length} log entries`,
         `Activity:   ${activeJobs} active job(s), ${subagentCount} subagent run(s)`,
       ].join("\n"))
       this.renderer.render(this.state)
@@ -1234,11 +1272,7 @@ export class TuiPlugin extends Service {
     const abort = new AbortController()
     this.compactAbort = abort
     this.state.running = true
-    this.state.setNotice(
-      arg
-        ? `Compacting conversation context (focus: ${arg})...`
-        : "Compacting conversation context...",
-    )
+    this.state.setNotice(undefined)
     this.renderer.render(this.state)
 
     try {

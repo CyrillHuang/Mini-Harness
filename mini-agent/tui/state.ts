@@ -1,4 +1,8 @@
 import type { ContextUsageSnapshot } from "../agent/service.js"
+import {
+  historyFromMessages,
+  type SessionHistoryItem,
+} from "../session/history.js"
 import type { LogEntry, TurnEndReason } from "../session/session.js"
 import type { SubagentTraceSnapshot } from "../subagents/types.js"
 import type { ApprovalOutcome, ApprovalRequest } from "../tools/permission.js"
@@ -6,13 +10,19 @@ import type { LlmDelta, Message } from "../types.js"
 import { matchSlashCommands, type SlashCommandSpec } from "./commands.js"
 import { moveCursorLeft, moveCursorRight } from "./terminal.js"
 
-export function thinkingToggleId(messageIndex: number): string {
-  return `thinking:${messageIndex}`
+export { extractCompactedSummary } from "../session/history.js"
+
+export function thinkingToggleId(itemIndex: number): string {
+  return `thinking:${itemIndex}`
+}
+
+export function compactionToggleId(itemIndex: number): string {
+  return `compaction:${itemIndex}`
 }
 
 /** 保存当前一次交互的显示数据，不持有终端或 Agent。 */
 export class TuiState {
-  messages: readonly Message[] = []
+  history: readonly SessionHistoryItem[] = []
   pendingUserText = ""
   pendingText = ""
   pendingReasoning = ""
@@ -23,6 +33,7 @@ export class TuiState {
   scrollOffset = 0
   reason?: TurnEndReason
   notice?: string
+  compactingNotice?: string
   contextUsage?: ContextUsageSnapshot
   approval?: ApprovalRequest
   approvalQueueSize = 0
@@ -43,7 +54,7 @@ export class TuiState {
 
   /** 切换 Session 时清空上一会话的显示状态。 */
   resetSession(): void {
-    this.messages = []
+    this.history = []
     this.pendingUserText = ""
     this.pendingText = ""
     this.pendingReasoning = ""
@@ -54,6 +65,7 @@ export class TuiState {
     this.scrollOffset = 0
     this.reason = undefined
     this.notice = undefined
+    this.compactingNotice = undefined
     this.contextUsage = undefined
     this.approval = undefined
     this.approvalQueueSize = 0
@@ -75,7 +87,7 @@ export class TuiState {
     this.pendingUserText = userText
     this.pendingUserBaseline = this.userCount
     this.pendingUserBaselineSeq = entries
-      .filter((entry) => entry.type === "user/message")
+      .filter((entry) => entry.type === "user/message" && entry.surfaceOp === "append")
       .at(-1)?.seq
     this.beginTurn()
   }
@@ -193,6 +205,10 @@ export class TuiState {
     this.notice = notice
   }
 
+  setCompacting(notice: string | undefined): void {
+    this.compactingNotice = notice
+  }
+
   setContextUsage(usage: ContextUsageSnapshot | undefined): void {
     this.contextUsage = usage
   }
@@ -224,14 +240,19 @@ export class TuiState {
     }
   }
 
-  sync(messages: readonly Message[], entries: readonly LogEntry[] = []): void {
-    const users = messages.filter((message) => message.role === "user").length
-    const lastUserText = [...messages]
-      .reverse()
-      .find((message) => message.role === "user")?.text
+  /** 用独立的 SessionHistory（Layer 3）刷新会话区展示状态。 */
+  syncHistory(history: readonly SessionHistoryItem[], entries: readonly LogEntry[] = []): void {
+    const userMessages = history.filter(
+      (item): item is Extract<SessionHistoryItem, { kind: "message" }> =>
+        item.kind === "message" && item.message.role === "user",
+    )
+    const users = userMessages.length
+    const lastUserText = userMessages.at(-1)?.message.role === "user"
+      ? userMessages.at(-1)?.message.text
+      : undefined
     const latestUserEntry = [...entries]
       .reverse()
-      .find((entry) => entry.type === "user/message")
+      .find((entry) => entry.type === "user/message" && entry.surfaceOp === "append")
     const loggedThisSubmission = latestUserEntry?.type === "user/message"
       && latestUserEntry.seq > (this.pendingUserBaselineSeq ?? -1)
       && latestUserEntry.data.text === this.pendingUserText
@@ -254,7 +275,7 @@ export class TuiState {
     }
     this.userCount = users
 
-    // 用最新 assistant/message 的 seq 判断是否入账，兼容压缩后消息数减少。
+    // 用最新 assistant/message 的 seq 判断是否入账，兼容压缩后消息数变化。
     const latestAssistantSeq = [...entries]
       .reverse()
       .find((entry) => entry.type === "assistant/message")?.seq
@@ -264,7 +285,7 @@ export class TuiState {
       this.lastAssistantSeq = latestAssistantSeq
     }
 
-    this.messages = messages
+    this.history = history
     this.startedToolIds.clear()
     for (const entry of entries) {
       if (entry.type === "tool/call") this.startedToolIds.add(entry.data.id)
@@ -275,10 +296,20 @@ export class TuiState {
     }
   }
 
-  /** 按界面出现顺序返回所有可折叠/展开条目的 ID（思考块 + 工具调用）。 */
+  /** 兼容测试与无 SessionHistory 场景：按传入消息列表包装为历史条目，entries 仅用于辅助元数据。 */
+  sync(messages: readonly Message[], entries: readonly LogEntry[] = []): void {
+    this.syncHistory(historyFromMessages(messages), entries)
+  }
+
+  /** 按界面出现顺序返回所有可折叠/展开条目的 ID（压缩摘要 + 思考块 + 工具调用）。 */
   expandableIds(): string[] {
     const ids: string[] = []
-    this.messages.forEach((message, index) => {
+    this.history.forEach((item, index) => {
+      if (item.kind === "compaction") {
+        ids.push(item.id)
+        return
+      }
+      const message = item.message
       if (message.role !== "assistant") return
       if (message.reasoning?.trim()) ids.push(thinkingToggleId(index))
       for (const call of message.toolCalls ?? []) ids.push(call.id)

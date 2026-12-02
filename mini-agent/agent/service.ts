@@ -77,6 +77,17 @@ declare module "@deepseek-ai/cordis" {
       turn: number
       reason: TurnEndReason
     }) => void
+    "agent/compaction-start": (payload: {
+      trigger: CompactionPlan["trigger"]
+      shadowedCount: number
+    }) => void
+    "agent/compaction-end": (payload: {
+      trigger: CompactionPlan["trigger"]
+      shadowedCount: number
+      beforeTokens: number
+      afterTokens?: number
+      error?: string
+    }) => void
   }
 }
 
@@ -175,8 +186,9 @@ Preserve:
 - the user's goals, decisions, and constraints
 - important facts and conclusions
 - completed tool actions and relevant results
-- unresolved tasks or pending questions
+- unresolved tasks or pending questions as of the end of this excerpt
 
+Note: this excerpt may cover only earlier history while newer messages remain intact after your summary.
 Do not answer the user, call tools, or invent facts.
 Return only a concise summary that can be used as context.`
 
@@ -301,13 +313,35 @@ export class AgentPlugin extends Service {
         ? this.phase.abort.signal
         : undefined
     )
-    const result = await this.session.compact(
-      plan,
-      (messages) => this.summarizeMessages(messages, effectiveSignal, focus),
-      turn ?? (this.phase.kind === "running" ? this.phase.turn : null),
-    )
-    this.usageMeter?.reset()
-    return result
+    const beforeTokens = this.contextUsage().usedTokens
+    emitSafelyFrom(this.context, this, "agent/compaction-start", {
+      trigger: plan.trigger,
+      shadowedCount: plan.shadowedSeqs.length,
+    })
+    try {
+      const result = await this.session.compact(
+        plan,
+        (messages) => this.summarizeMessages(messages, effectiveSignal, focus),
+        turn ?? (this.phase.kind === "running" ? this.phase.turn : null),
+      )
+      this.usageMeter?.reset()
+      const afterTokens = this.contextUsage().usedTokens
+      emitSafelyFrom(this.context, this, "agent/compaction-end", {
+        trigger: plan.trigger,
+        shadowedCount: plan.shadowedSeqs.length,
+        beforeTokens,
+        afterTokens,
+      })
+      return result
+    } catch (error) {
+      emitSafelyFrom(this.context, this, "agent/compaction-end", {
+        trigger: plan.trigger,
+        shadowedCount: plan.shadowedSeqs.length,
+        beforeTokens,
+        error: errorMessage(error),
+      })
+      throw error
+    }
   }
 
   /** 手动触发整个当前可见上下文的压缩，支持附加保留重点说明。 */
@@ -403,8 +437,10 @@ export class AgentPlugin extends Service {
     this.ensureSessionUsageAnchor(session, baseMessages, envelope)
     const messages = overrideMessages ?? baseMessages
 
+    // 只要当前 Turn 仍在运行（尚未写入 turn/end），本轮内思考一直保留在请求链中，
+    // 避免在 assistant 写入与 tool/result 返回之间反复切换导致进度条上下跳动。
     const includeActiveReasoning =
-      this.phase.kind === "running" && messages.at(-1)?.role === "tool"
+      this.phase.kind === "running" && session?.interruptedActivity() !== undefined
     const measured = this.usageMeter
       ? this.usageMeter.measureDetails(messages, envelope, { includeActiveReasoning })
       : {

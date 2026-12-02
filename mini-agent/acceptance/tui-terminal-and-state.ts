@@ -1,11 +1,19 @@
 import assert from "node:assert/strict"
 import { emitKeypressEvents } from "node:readline"
 import { PassThrough } from "node:stream"
+import { deriveSessionHistory } from "../session/history.js"
+import { deriveMessages } from "../session/projection.js"
+import type { LogEntry } from "../session/session.js"
 import { matchSlashCommands, parseSlashCommand } from "../tui/commands.js"
 import { renderMarkdownLines } from "../tui/markdown.js"
 import { formatContextStatusBar, TuiRenderer } from "../tui/renderer.js"
 import { buildResumeRows } from "../tui/resume-picker.js"
-import { thinkingToggleId, TuiState } from "../tui/state.js"
+import {
+  compactionToggleId,
+  extractCompactedSummary,
+  thinkingToggleId,
+  TuiState,
+} from "../tui/state.js"
 import {
   CsiReassembler,
   displayWidth,
@@ -350,5 +358,176 @@ const streamingPartial = renderMarkdownLines("正在输入 `half_code\n\n```ts\n
 assert.ok(streamingPartial.includes("`half_code"))
 assert.ok(streamingPartial.includes("│ const x = 1"))
 assert.ok(!streamingPartial.includes("╰───"), "unclosed streaming code fence should omit bottom border until closed")
+
+// 11. Live compaction indicators & collapsible compacted-summary history card
+const compactUiState = new TuiState()
+compactUiState.begin("Long task")
+compactUiState.setCompacting("Auto-compacting context...")
+let compactFrame = ""
+const compactRenderer = new TuiRenderer((chunk) => { compactFrame = chunk }, createTuiTheme(false), () => 24, () => 90)
+compactRenderer.render(compactUiState)
+assert.ok(compactFrame.includes("● Auto-compacting context…"), "composer badge should show Auto-compacting context")
+assert.ok(compactFrame.includes("● Auto-compacting context..."), "chat stream should show live compaction status")
+
+compactUiState.setCompacting("Compacting context...")
+compactRenderer.render(compactUiState)
+assert.ok(compactFrame.includes("● Compacting context…"), "manual compact should show Compacting context badge")
+assert.ok(compactFrame.includes("● Compacting context..."), "manual compact should show live status in chat stream")
+
+assert.equal(
+  extractCompactedSummary("<compacted-summary>\nKey progress here\n</compacted-summary>"),
+  "Key progress here",
+)
+assert.equal(extractCompactedSummary("normal user message"), undefined)
+
+const summaryState = new TuiState()
+summaryState.sync([
+  {
+    role: "user",
+    text: "<compacted-summary>\n## Goal\n- Fixed animation loop in `pelican.html`\n</compacted-summary>",
+  },
+  { role: "assistant", text: "Continuing from the compacted state." },
+])
+assert.deepEqual(summaryState.expandableIds(), [compactionToggleId(0)])
+assert.equal(summaryState.focusedToolId, compactionToggleId(0))
+
+let summaryFrame = ""
+const summaryRenderer = new TuiRenderer((chunk) => { summaryFrame = chunk }, createTuiTheme(false), () => 24, () => 90)
+summaryRenderer.render(summaryState)
+assert.ok(summaryFrame.includes("● > Context compacted (Ctrl+E to expand)"), "collapsed summary should render compact prompt")
+assert.ok(!summaryFrame.includes("<compacted-summary>"), "raw XML tag should never be shown")
+assert.ok(!summaryFrame.includes("Fixed animation loop"), "summary body should stay hidden while collapsed")
+
+summaryState.toggleTool(compactionToggleId(0))
+summaryRenderer.render(summaryState)
+assert.ok(summaryFrame.includes("● v Context compacted (Ctrl+E to collapse)"), "expanded header should flip chevron")
+assert.ok(summaryFrame.includes("│ Fixed animation loop") || summaryFrame.includes("Fixed animation loop"), "expanded card should show summary body")
+assert.ok(!summaryFrame.includes("<compacted-summary>"), "expanded card should omit raw wrapper tags")
+assert.ok(!summaryFrame.includes("shadowed"), "expanded card should not list compacted message metadata")
+
+// 12. Dedicated SessionHistory (Layer 3) isolates display history from Model View (Layer 2):
+//     preserves compacted old turns, supports multiple compactions in place, and respects /undo & failed compactions.
+const chronoEntries: LogEntry[] = [
+  { seq: 0, time: 1, type: "session/start", data: { sessionId: "s1", sessionName: "s1", cwd: "/tmp" } },
+  { seq: 1, time: 2, type: "turn/start", data: { turn: 1 } },
+  { seq: 2, time: 3, type: "user/message", surfaceOp: "append", data: { role: "user", text: "Old turn 1" } },
+  { seq: 3, time: 4, type: "assistant/message", surfaceOp: "append", data: { role: "assistant", text: "Old reply 1" } },
+  { seq: 4, time: 5, type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } },
+  { seq: 5, time: 6, type: "turn/start", data: { turn: 2 } },
+  { seq: 6, time: 7, type: "user/message", surfaceOp: "append", data: { role: "user", text: "Retry current turn" } },
+  { seq: 7, time: 8, type: "assistant/message", surfaceOp: "append", data: { role: "assistant", text: "Step before compaction" } },
+  { seq: 8, time: 9, type: "compaction/start", data: { compactionId: "compaction-1", turn: 2 } },
+  {
+    seq: 9,
+    time: 10,
+    type: "compaction/summary",
+    data: {
+      compactionId: "compaction-1",
+      summary: "First compaction summary",
+      shadowedRange: { start: 2, end: 3 },
+      shadowedSeqs: [2, 3],
+    },
+  },
+  {
+    seq: 10,
+    time: 11,
+    type: "user/message",
+    surfaceOp: { op: "replace", start: 2, end: 3 },
+    data: { role: "user", text: "<compacted-summary>\nFirst compaction summary\n</compacted-summary>" },
+  },
+  { seq: 11, time: 12, type: "compaction/end", data: { compactionId: "compaction-1", turn: 2 } },
+  { seq: 12, time: 13, type: "assistant/message", surfaceOp: "append", data: { role: "assistant", text: "Step after compaction 1" } },
+  // Second compaction absorbs compaction-1 and turn 2's earlier messages in Layer 2
+  { seq: 13, time: 14, type: "compaction/start", data: { compactionId: "compaction-2", turn: 2 } },
+  {
+    seq: 14,
+    time: 15,
+    type: "compaction/summary",
+    data: {
+      compactionId: "compaction-2",
+      summary: "Second cumulative summary",
+      shadowedRange: { start: 10, end: 7 },
+      shadowedSeqs: [10, 6, 7],
+    },
+  },
+  {
+    seq: 15,
+    time: 16,
+    type: "user/message",
+    surfaceOp: { op: "replace", start: 10, end: 7 },
+    data: { role: "user", text: "<compacted-summary>\nSecond cumulative summary\n</compacted-summary>" },
+  },
+  { seq: 16, time: 17, type: "compaction/end", data: { compactionId: "compaction-2", turn: 2 } },
+  { seq: 17, time: 18, type: "assistant/message", surfaceOp: "append", data: { role: "assistant", text: "Step after compaction 2" } },
+  { seq: 18, time: 19, type: "turn/end", data: { turn: 2, reason: { kind: "completed" } } },
+  // Failed compaction must not appear in SessionHistory
+  { seq: 19, time: 20, type: "compaction/start", data: { compactionId: "compaction-failed", turn: null } },
+  {
+    seq: 20,
+    time: 21,
+    type: "compaction/summary",
+    data: {
+      compactionId: "compaction-failed",
+      summary: "Should not appear",
+      shadowedRange: { start: 15, end: 15 },
+      shadowedSeqs: [15],
+    },
+  },
+  { seq: 21, time: 22, type: "compaction/end", data: { compactionId: "compaction-failed", turn: null, error: "interrupted" } },
+  // Undone turn must be excluded from both Layer 2 and Layer 3
+  { seq: 22, time: 23, type: "turn/start", data: { turn: 3 } },
+  { seq: 23, time: 24, type: "user/message", surfaceOp: "append", data: { role: "user", text: "Undone prompt" } },
+  { seq: 24, time: 25, type: "assistant/message", surfaceOp: "append", data: { role: "assistant", text: "Undone reply" } },
+  { seq: 25, time: 26, type: "turn/end", data: { turn: 3, reason: { kind: "completed" } } },
+  { seq: 26, time: 27, type: "turn/undo", data: { turn: 3, restoredFiles: [] } },
+]
+
+// Layer 2 (Model View): old turns & first summary are hidden behind the latest summary
+const modelMessages = deriveMessages(chronoEntries)
+assert.equal(modelMessages.length, 3, "model view should only have summary-2 + retained + latest step")
+assert.ok(
+  modelMessages[0]?.role === "user" && modelMessages[0].text.includes("Second cumulative summary"),
+  "model context must keep latest compacted summary at index 0",
+)
+assert.ok(!modelMessages.some((m) => m.text.includes("Old turn 1")), "old turn must be hidden from model context")
+assert.ok(!modelMessages.some((m) => m.text.includes("Undone prompt")), "undone turn must be hidden from model context")
+
+// Layer 3 (SessionHistory): preserves all non-undone turns + both compaction dividers in chronological order
+const displayHistory = deriveSessionHistory(chronoEntries)
+assert.equal(
+  displayHistory.filter((item) => item.kind === "compaction").length,
+  2,
+  "SessionHistory should retain both succeeded compactions and ignore failed one",
+)
+assert.ok(
+  !displayHistory.some((item) => item.kind === "message" && item.message.text.includes("Undone")),
+  "SessionHistory must omit undone turns",
+)
+
+const chronoState = new TuiState()
+chronoState.syncHistory(displayHistory, chronoEntries)
+let chronoFrame = ""
+const chronoRenderer = new TuiRenderer((chunk) => { chronoFrame = chunk }, createTuiTheme(false), () => 40, () => 90)
+chronoRenderer.render(chronoState)
+
+const oldTurnIdx = chronoFrame.indexOf("Old turn 1")
+const beforeIdx = chronoFrame.indexOf("Step before compaction")
+const firstMarkerIdx = chronoFrame.indexOf("● > Context compacted (Ctrl+E to expand)")
+const after1Idx = chronoFrame.indexOf("Step after compaction 1")
+const secondMarkerIdx = chronoFrame.indexOf("● > Context compacted (Ctrl+E to expand)", firstMarkerIdx + 1)
+const after2Idx = chronoFrame.indexOf("Step after compaction 2")
+assert.ok(oldTurnIdx >= 0 && oldTurnIdx < beforeIdx, "old compacted turn must remain visible in TUI history")
+assert.ok(firstMarkerIdx > beforeIdx && after1Idx > firstMarkerIdx, "first compaction divider must sit between pre- and post-compaction steps")
+assert.ok(secondMarkerIdx > after1Idx && after2Idx > secondMarkerIdx, "second compaction divider must sit at its own chronological trigger point")
+assert.ok(!chronoFrame.includes("First compaction summary"), "summary #1 should stay hidden until expanded")
+assert.ok(!chronoFrame.includes("Second cumulative summary"), "summary #2 should stay hidden until expanded")
+assert.ok(!chronoFrame.includes("Should not appear"), "failed compaction summary must not render")
+
+assert.deepEqual(chronoState.expandableIds(), ["compaction-1", "compaction-2"])
+chronoState.toggleTool("compaction-1")
+chronoRenderer.render(chronoState)
+const expanded1Idx = chronoFrame.indexOf("First compaction summary")
+assert.ok(expanded1Idx > beforeIdx && expanded1Idx < chronoFrame.indexOf("Step after compaction 1"), "expanding compaction-1 should show only summary #1 in place")
+assert.ok(!chronoFrame.includes("Second cumulative summary"), "compaction-2 should remain collapsed independently")
 
 console.log("tui terminal and state acceptance passed")

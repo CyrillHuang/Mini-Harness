@@ -1,4 +1,5 @@
 import type { ContextUsageSnapshot } from "../agent/service.js"
+import type { SessionHistoryItem } from "../session/history.js"
 import type { SubagentTraceSnapshot } from "../subagents/types.js"
 import { suggestAllowRule } from "../tools/permission-rules.js"
 import {
@@ -10,7 +11,7 @@ import { renderMarkdownLines } from "./markdown.js"
 import { thinkingToggleId, type TuiState } from "./state.js"
 import { displayWidth, fitDisplayWidth, layoutInputLines, wrapLine, writeFrame } from "./terminal.js"
 import type { TuiTheme } from "./theme.js"
-import type { Message, ToolCall, ToolResult } from "../types.js"
+import type { ToolCall, ToolResult } from "../types.js"
 
 const COLLAPSED_DIFF_PREVIEW_LINES = 8
 const APPROVAL_DIFF_PREVIEW_LINES = 10
@@ -22,13 +23,14 @@ const LIVE_THINKING_TAIL_LINES = 12
 /** 根据状态绘制内容区和固定底部操作栏。 */
 export class TuiRenderer {
   private cachedContent?: {
-    messages: readonly Message[]
+    history: readonly SessionHistoryItem[]
     pendingUserText: string
     pendingText: string
     pendingReasoning: string
     running: boolean
     reason: TuiState["reason"]
     notice: string | undefined
+    compactingNotice: string | undefined
     approval: TuiState["approval"]
     approvalPreviewDiff: string | undefined
     approvalQueueSize: number
@@ -181,9 +183,16 @@ export class TuiRenderer {
             ["Esc", "sessions"],
             ["/help", "commands"],
           ]
-      const leftBadge = state.running
-        ? { text: "● working…", paint: this.theme.tool }
-        : undefined
+      const leftBadge = state.compactingNotice
+        ? {
+            text: state.compactingNotice.startsWith("Compacting")
+              ? "● Compacting context…"
+              : "● Auto-compacting context…",
+            paint: this.theme.borderAccent,
+          }
+        : state.running
+          ? { text: "● working…", paint: this.theme.tool }
+          : undefined
       const topBorder = buildComposerTopBorder(
         columns,
         this.theme,
@@ -229,13 +238,14 @@ export class TuiRenderer {
     const startedToolIds = [...state.startedToolIds].sort().join("\0")
     const cached = this.cachedContent
     if (cached
-      && cached.messages === state.messages
+      && cached.history === state.history
       && cached.pendingUserText === state.pendingUserText
       && cached.pendingText === state.pendingText
       && cached.pendingReasoning === state.pendingReasoning
       && cached.running === state.running
       && cached.reason === state.reason
       && cached.notice === state.notice
+      && cached.compactingNotice === state.compactingNotice
       && cached.approval === state.approval
       && cached.approvalPreviewDiff === state.approval?.previewDiff
       && cached.approvalQueueSize === state.approvalQueueSize
@@ -251,13 +261,14 @@ export class TuiRenderer {
 
     const lines = this.contentBlocks(state).flat()
     this.cachedContent = {
-      messages: state.messages,
+      history: state.history,
       pendingUserText: state.pendingUserText,
       pendingText: state.pendingText,
       pendingReasoning: state.pendingReasoning,
       running: state.running,
       reason: state.reason,
       notice: state.notice,
+      compactingNotice: state.compactingNotice,
       approval: state.approval,
       approvalPreviewDiff: state.approval?.previewDiff,
       approvalQueueSize: state.approvalQueueSize,
@@ -274,16 +285,25 @@ export class TuiRenderer {
   }
 
   private contentBlocks(state: TuiState): string[][] {
-    const resultByCall = new Map(
-      state.messages
-        .filter((message) => message.role === "tool")
-        .map((message) => [message.toolCallId, message] as const),
-    )
+    const resultByCall = new Map<string, ToolResult>()
+    for (const item of state.history) {
+      if (item.kind === "message" && item.message.role === "tool") {
+        resultByCall.set(item.message.toolCallId, item.message)
+      }
+    }
     const blocks: string[][] = []
     let assistantBlock: string[] | undefined
     let assistantStarted = false
-    for (let messageIndex = 0; messageIndex < state.messages.length; messageIndex += 1) {
-      const message = state.messages[messageIndex]!
+    for (let itemIndex = 0; itemIndex < state.history.length; itemIndex += 1) {
+      const item = state.history[itemIndex]!
+      if (item.kind === "compaction") {
+        if (blocks.length > 0) blocks.push([""])
+        blocks.push(this.renderCompactionBlock(item.id, item.summary, state))
+        assistantBlock = undefined
+        assistantStarted = false
+        continue
+      }
+      const message = item.message
       if (message.role === "user") {
         if (blocks.length > 0) blocks.push([""])
         blocks.push(this.renderUserBlock(message.text))
@@ -303,7 +323,7 @@ export class TuiRenderer {
         }
         if (!assistantBlock) continue
         if (hasReasoning && message.reasoning) {
-          const toggleId = thinkingToggleId(messageIndex)
+          const toggleId = thinkingToggleId(itemIndex)
           const expanded = state.expandedTools.has(toggleId)
           const focused = state.focusedToolId === toggleId
           const trimmed = message.reasoning.trim()
@@ -453,6 +473,9 @@ export class TuiRenderer {
       if (hasPendingText && assistantBlock) {
         assistantBlock.push(...renderMarkdownLines(state.pendingText, this.columns(), this.theme))
       }
+    }
+    if (state.compactingNotice) {
+      blocks.push([this.theme.borderAccent(`● ${state.compactingNotice}`)])
     }
     if (!state.running) {
       if (state.notice) blocks.push(this.wrapBlock(state.notice).map(this.theme.warning))
@@ -686,6 +709,56 @@ export class TuiRenderer {
       return this.theme.dotRunning("●")
     }
     return this.theme.dotError("●")
+  }
+
+  private renderCompactionBlock(
+    toggleId: string,
+    summary: string,
+    state: TuiState,
+  ): string[] {
+    const width = Math.max(1, this.columns())
+    const expanded = state.expandedTools.has(toggleId)
+    const focused = state.focusedToolId === toggleId
+    const chevron = expanded ? "v" : ">"
+    const hint = expanded ? " (Ctrl+E to collapse)" : " (Ctrl+E to expand)"
+    const title = `● ${chevron} Context compacted`
+
+    let headerLine: string
+    const fullPlain = `── ${title}${hint} `
+    const shortPlain = `── ${title} `
+    if (displayWidth(fullPlain) + 2 <= width) {
+      const rightRule = "─".repeat(Math.max(0, width - displayWidth(fullPlain)))
+      headerLine =
+        this.theme.border("── ")
+        + this.theme.borderAccent(title)
+        + this.theme.subtle(hint)
+        + " "
+        + this.theme.border(rightRule)
+    } else if (displayWidth(shortPlain) <= width) {
+      const rightRule = "─".repeat(Math.max(0, width - displayWidth(shortPlain)))
+      headerLine =
+        this.theme.border("── ")
+        + this.theme.borderAccent(title)
+        + " "
+        + this.theme.border(rightRule)
+    } else {
+      const fitted = fitDisplayWidth(title, width).trimEnd()
+      const pad = " ".repeat(Math.max(0, width - displayWidth(fitted)))
+      headerLine = this.theme.borderAccent(fitted) + pad
+    }
+
+    const lines = [focused ? this.theme.selected(headerLine) : headerLine]
+    if (!expanded) return lines
+
+    const bodyWidth = Math.max(1, width - 2)
+    const bodyLines = summary.length > 0
+      ? renderMarkdownLines(summary, bodyWidth, this.theme)
+      : [this.theme.muted("(empty summary)")]
+    for (const line of bodyLines) {
+      lines.push(this.theme.border("│ ") + line)
+    }
+    lines.push(this.theme.border("─".repeat(width)))
+    return lines
   }
 
   private renderUserBlock(text: string): string[] {
