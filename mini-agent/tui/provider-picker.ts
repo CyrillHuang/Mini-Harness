@@ -336,6 +336,7 @@ export class ProviderPicker {
     const descriptions: Record<ReasoningEffort, string> = {
       off: "Disable thinking mode for fastest responses",
       low: "Light thinking for quick tasks and simple edits",
+      medium: "Moderate thinking depth (default for subagents)",
       high: "Default balanced deep thinking (recommended)",
       max: "Maximum reasoning depth for hard problems",
     }

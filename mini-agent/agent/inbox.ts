@@ -26,6 +26,10 @@ export class Inbox {
     return this.nextTurn.length + this.nextStep.length
   }
 
+  discard(target: InboxTarget): UserMessage[] {
+    return this.queueFor(target).splice(0)
+  }
+
   private queueFor(target: InboxTarget): UserMessage[] {
     return target === "next-turn" ? this.nextTurn : this.nextStep
   }

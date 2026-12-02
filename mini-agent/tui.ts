@@ -2,6 +2,7 @@ import { emitKeypressEvents } from "node:readline"
 import { homedir } from "node:os"
 import { stdin as input, stdout as output } from "node:process"
 import { Service, type Context } from "@deepseek-ai/cordis"
+import type { SessionStartMode } from "./cli.js"
 import { isReasoningEffort, isSupportedProvider } from "./llm/providers.js"
 import { syncSystemPromptSections } from "./prompt/system-prompt.js"
 import { agentStateDir } from "./session/storage-path.js"
@@ -35,6 +36,7 @@ import {
   saveSandboxNetwork,
   settingsFilePath,
   suggestAllowRule,
+  type ApprovalMode,
 } from "./tools/permission-rules.js"
 import { isSandboxMode, probeSandbox } from "./tools/sandbox.js"
 import type { ToolCall, ToolResult } from "./types.js"
@@ -44,6 +46,14 @@ declare module "@deepseek-ai/cordis" {
     tui: TuiPlugin
   }
 }
+
+export type TuiStartOptions = Readonly<{
+  cwd?: string
+  sessionMode?: SessionStartMode
+  sessionId?: string
+  preserveModelOverride?: boolean
+  approvalModeOverride?: ApprovalMode
+}>
 
 type PendingApprovalItem = {
   request: ApprovalRequest
@@ -56,6 +66,7 @@ export class TuiPlugin extends Service {
 
   private running?: Promise<void>
   private interactive = false
+  private approvalModeOverride?: ApprovalMode
   private compactAbort?: AbortController
   private runOverlay?: <T>(fn: (signal: AbortSignal) => Promise<T>) => Promise<T>
   private readonly approvalQueue: PendingApprovalItem[] = []
@@ -105,8 +116,19 @@ export class TuiPlugin extends Service {
         ctx.on("agent/turn-end", ({ reason }) => {
           if (!this.interactive) return
           this.state.setCompacting(undefined)
+          const remainingSteers = this.state.drainQueuedSteers()
+          if (reason.kind === "aborted" && remainingSteers.length > 0 && !this.state.input.trim()) {
+            this.state.setInput(remainingSteers.join("\n"))
+          }
           this.syncState()
+          this.state.focusedToolId = this.state.latestToolOrExpandableId()
           this.state.finish(reason)
+          this.renderer.render(this.state)
+        }),
+        ctx.on("agent/steer-applied", ({ texts }) => {
+          if (!this.interactive) return
+          this.state.consumeSteers(texts)
+          this.syncState()
           this.renderer.render(this.state)
         }),
         ctx.on("agent/compaction-start", ({ trigger }) => {
@@ -195,15 +217,16 @@ export class TuiPlugin extends Service {
   }
 
   /** 启动交互循环；重复调用会等待同一个循环。 */
-  start(): Promise<void> {
+  start(options: TuiStartOptions = {}): Promise<void> {
     this.ctx.fiber.assertActive()
-    this.running ??= this.runLoop().finally(() => {
+    this.approvalModeOverride = options.approvalModeOverride
+    this.running ??= this.runLoop(options).finally(() => {
       this.running = undefined
     })
     return this.running
   }
 
-  private async runLoop(): Promise<void> {
+  private async runLoop(options: TuiStartOptions): Promise<void> {
     const stop = new AbortController()
     const alternateScreen = Boolean(output.isTTY)
     const onSignal = () => {
@@ -223,34 +246,89 @@ export class TuiPlugin extends Service {
       "tui input",
     )
 
+    let pendingDirectStart: {
+      cwd: string
+      sessionMode: SessionStartMode
+      sessionId?: string
+    } | undefined = {
+      cwd: options.cwd ?? process.cwd(),
+      sessionMode: options.sessionMode ?? "new",
+      ...(options.sessionId ? { sessionId: options.sessionId } : {}),
+    }
+
     try {
       while (!stop.signal.aborted) {
-        const workspacePath = await this.workspacePicker.pick(homedir(), stop.signal)
+        let workspacePath: string | undefined
+        let skipSessionPickerOnce = false
+        let directSessionMode: SessionStartMode | undefined
+        let directSessionId: string | undefined
+
+        if (pendingDirectStart) {
+          workspacePath = pendingDirectStart.cwd
+          directSessionMode = pendingDirectStart.sessionMode
+          directSessionId = pendingDirectStart.sessionId
+          skipSessionPickerOnce = directSessionMode !== "resume" || directSessionId !== undefined
+          pendingDirectStart = undefined
+        } else {
+          workspacePath = await this.workspacePicker.pick(homedir(), stop.signal)
+        }
         if (workspacePath === undefined) return
         const workspace = this.ctx.workspaceRegistry.create(workspacePath)
 
         while (!stop.signal.aborted) {
-          const summaries = await this.ctx.sessions.list(workspace.path)
-          const choice = await this.sessionPicker.pick(workspace.path, summaries, stop.signal)
-          if (!choice) break
-          const isExistingSession = choice.kind === "open" || choice.kind === "rename"
-          if (choice.kind === "open") {
-            await this.ctx.sessions.restore(choice.id)
-          } else if (choice.kind === "rename") {
-            await this.ctx.sessions.rename(choice.id, choice.name)
-            await this.ctx.sessions.restore(choice.id)
+          let isExistingSession = false
+          let startupNotice: string | undefined
+
+          if (skipSessionPickerOnce) {
+            skipSessionPickerOnce = false
+            if (directSessionMode === "resume" && directSessionId) {
+              await this.ctx.sessions.restore(directSessionId)
+              isExistingSession = true
+            } else if (directSessionMode === "continue") {
+              const summaries = await this.ctx.sessions.list(workspace.path)
+              const latest = summaries[0]
+              if (latest) {
+                await this.ctx.sessions.restore(latest.id)
+                isExistingSession = true
+              } else {
+                const session = this.ctx.sessions.create({
+                  cwd: workspace.path,
+                  name: process.env.MINI_AGENT_SESSION_NAME,
+                })
+                this.ctx.sessions.select(session.sessionId)
+                startupNotice = "No previous session in this workspace; started a new session."
+              }
+            } else {
+              const session = this.ctx.sessions.create({
+                cwd: workspace.path,
+                name: process.env.MINI_AGENT_SESSION_NAME,
+              })
+              this.ctx.sessions.select(session.sessionId)
+            }
           } else {
-            const session = this.ctx.sessions.create({
-              cwd: workspace.path,
-              name: choice.name ?? process.env.MINI_AGENT_SESSION_NAME,
-            })
-            this.ctx.sessions.select(session.sessionId)
+            const summaries = await this.ctx.sessions.list(workspace.path)
+            const choice = await this.sessionPicker.pick(workspace.path, summaries, stop.signal)
+            if (!choice) break
+            isExistingSession = choice.kind === "open" || choice.kind === "rename"
+            if (choice.kind === "open") {
+              await this.ctx.sessions.restore(choice.id)
+            } else if (choice.kind === "rename") {
+              await this.ctx.sessions.rename(choice.id, choice.name)
+              await this.ctx.sessions.restore(choice.id)
+            } else {
+              const session = this.ctx.sessions.create({
+                cwd: workspace.path,
+                name: choice.name ?? process.env.MINI_AGENT_SESSION_NAME,
+              })
+              this.ctx.sessions.select(session.sessionId)
+            }
           }
-          this.syncSessionModel(isExistingSession)
+
+          this.syncSessionModel(isExistingSession && !options.preserveModelOverride)
           await syncSystemPromptSections(this.ctx)
           const recoveryNotice = this.ctx.agent.session.consumeRecoveryNotice()
           this.state.resetSession()
-          this.state.setNotice(recoveryNotice)
+          this.state.setNotice(recoveryNotice ?? startupNotice)
           const action = await this.runInteractive(stop)
           if (action === "back") continue
           return
@@ -306,7 +384,7 @@ export class TuiPlugin extends Service {
         const pasted = pasteBuffer
         pasteBuffer = ""
         pasteSawCr = false
-        if (pasted && !this.state.running && this.approvalQueue.length === 0) {
+        if (pasted && !this.compactAbort && this.approvalQueue.length === 0) {
           this.state.insert(pasted)
           this.renderer.render(this.state)
         }
@@ -431,6 +509,7 @@ export class TuiPlugin extends Service {
               return
             }
             this.state.clearInput()
+            if (this.state.scrollOffset > 0) this.state.scrollToBottom()
             if (picked.name === "/exit") {
               interactionStop.abort()
               return
@@ -454,9 +533,26 @@ export class TuiPlugin extends Service {
       else if (key.name === "backspace") this.state.backspace()
       else if (key.name === "delete") this.state.delete()
       else if (isNewlineKey(key)) {
-        if (!this.state.running) this.state.insert("\n")
+        if (!this.compactAbort) this.state.insert("\n")
       } else if (key.name === "return") {
-        if (!this.state.running) {
+        if (this.state.running) {
+          if (!this.compactAbort) {
+            const candidate = this.state.input.trim()
+            if (candidate.length > 0) {
+              const isSlash = candidate === "/exit"
+                || (candidate.startsWith("/") && Boolean(findSlashCommand(parseSlashCommand(candidate).name)))
+              if (!isSlash) {
+                const steerText = this.state.clearInput().trim()
+                this.state.scrollToBottom()
+                this.state.enqueueSteer(steerText)
+                this.ctx.agent.steer(steerText)
+              }
+            } else if (this.state.scrollOffset > 0) {
+              this.state.scrollToBottom()
+            }
+          }
+        } else {
+          if (this.state.scrollOffset > 0) this.state.scrollToBottom()
           const command = this.state.clearInput().trim()
           if (command === "/exit") interactionStop.abort()
           else if (command.startsWith("/")) void this.handleSlashCommand(command)
@@ -612,7 +708,7 @@ export class TuiPlugin extends Service {
     this.state.setContextUsage({
       ...usage,
       effort: this.ctx.providers.effort,
-      approvalMode: loadApprovalMode(),
+      approvalMode: this.approvalModeOverride ?? loadApprovalMode(),
       sandboxLabel,
     })
   }
@@ -625,6 +721,7 @@ export class TuiPlugin extends Service {
       ? (direction > 0 ? 0 : ids.length - 1)
       : (current + direction + ids.length) % ids.length
     this.state.focusedToolId = ids[index]
+    this.state.revealFocus = true
     this.renderer.render(this.state)
   }
 
@@ -636,6 +733,7 @@ export class TuiPlugin extends Service {
     if (!targetId) return
     this.state.focusedToolId = targetId
     this.state.toggleTool(targetId)
+    this.state.revealFocus = true
     this.renderer.render(this.state)
     const call = this.toolCalls().find((item) => item.id === targetId)
     if (call) void this.loadSubagentTraceIfNeeded(call)
@@ -1073,7 +1171,7 @@ export class TuiPlugin extends Service {
     if (arg) {
       const normalized = arg.trim().toLowerCase()
       if (!isReasoningEffort(normalized)) {
-        this.state.setNotice(`Unsupported effort: ${arg}\nSupported levels: off, low, high, max`)
+        this.state.setNotice(`Unsupported effort: ${arg}\nSupported levels: off, low, medium, high, max`)
         this.renderer.render(this.state)
         return
       }

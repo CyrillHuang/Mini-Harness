@@ -17,11 +17,11 @@ import type { LlmAdapter } from "./service.js"
 export type { ReasoningEffort }
 export type SupportedProviderId = "qwen" | "deepseek"
 
-export const REASONING_EFFORTS: readonly ReasoningEffort[] = ["off", "low", "high", "max"]
+export const REASONING_EFFORTS: readonly ReasoningEffort[] = ["off", "low", "medium", "high", "max"]
 export const DEFAULT_REASONING_EFFORT: ReasoningEffort = "high"
 
 export function isReasoningEffort(value: string): value is ReasoningEffort {
-  return value === "off" || value === "low" || value === "high" || value === "max"
+  return value === "off" || value === "low" || value === "medium" || value === "high" || value === "max"
 }
 
 export type ProviderSpec = Readonly<{
@@ -49,6 +49,7 @@ export const PROVIDER_SPECS: Readonly<Record<SupportedProviderId, ProviderSpec>>
     extraBody: (effort) => {
       if (effort === "off") return { enable_thinking: false }
       if (effort === "low") return { enable_thinking: true, thinking_budget: 2048 }
+      if (effort === "medium") return { enable_thinking: true, thinking_budget: 4096 }
       if (effort === "high") return { enable_thinking: true, thinking_budget: 8192 }
       return { enable_thinking: true }
     },
@@ -57,7 +58,7 @@ export const PROVIDER_SPECS: Readonly<Record<SupportedProviderId, ProviderSpec>>
     id: "deepseek",
     label: "DeepSeek",
     defaultBaseUrl: "https://api.deepseek.com/v1",
-    defaultContextWindow: 65536,
+    defaultContextWindow: 131072,
     baseUrlEnv: "DEEPSEEK_BASE_URL",
     apiKeyEnv: "DEEPSEEK_API_KEY",
     modelEnv: "DEEPSEEK_MODEL",
@@ -117,6 +118,8 @@ declare module "@deepseek-ai/cordis" {
 export type ProviderConfigOptions = {
   /** CLI 显式传入的临时提供商覆盖（不覆写全局 settings.json）。 */
   initialProvider?: SupportedProviderId
+  /** CLI 显式传入的临时模型覆盖（不覆写全局 settings.json）。 */
+  initialModel?: string
   /** 仅用于解析 agentStateDir（如测试隔离 MINI_AGENT_HOME）。 */
   env?: NodeJS.ProcessEnv
 }
@@ -140,6 +143,7 @@ export class ProviderConfigService extends Service {
   private readonly legacyFile: string
   private readonly auth: Partial<Record<SupportedProviderId, { apiKey: string }>> = {}
   private cliOverrideProvider?: SupportedProviderId
+  private cliOverrideModel?: string
   private defaultProvider?: SupportedProviderId
   private defaultEffort: ReasoningEffort = DEFAULT_REASONING_EFFORT
   private _effort: ReasoningEffort = DEFAULT_REASONING_EFFORT
@@ -157,7 +161,11 @@ export class ProviderConfigService extends Service {
     this.loadAll()
 
     this.cliOverrideProvider = options.initialProvider
+    this.cliOverrideModel = options.initialModel?.trim() || undefined
     this._activeProvider = this.resolveDefaultProvider()
+    if (this.cliOverrideModel) {
+      this.runtimeModels[this._activeProvider] = this.cliOverrideModel
+    }
     this._effort = this.defaultEffort
 
     ctx.effect(() => {
@@ -240,6 +248,7 @@ export class ProviderConfigService extends Service {
     const persist = options.persist ?? true
     this.runtimeModels[id] = trimmed
     if (persist) {
+      this.cliOverrideModel = undefined
       this.defaultModels[id] = trimmed
       this.persistSettings()
     }
@@ -272,6 +281,9 @@ export class ProviderConfigService extends Service {
       this.syncAdapter(id)
     }
     this._activeProvider = this.resolveDefaultProvider()
+    if (this.cliOverrideModel) {
+      this.runtimeModels[this._activeProvider] = this.cliOverrideModel
+    }
     this.syncAdapter(this._activeProvider)
     return this.getProvider(this._activeProvider)
   }

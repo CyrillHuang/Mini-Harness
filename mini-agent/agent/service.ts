@@ -12,11 +12,15 @@ import type {
   CompactionPlan,
   CompactionPolicy,
 } from "../session/compaction.js"
-import type { LlmModelInfo } from "../llm/service.js"
+import type { LlmCallOptions, LlmModelInfo, ReasoningEffort } from "../llm/service.js"
 import {
   normalizeLlmError,
   type LlmFailure,
 } from "../llm/errors.js"
+import {
+  applyToolOutputPruning,
+  selectToolOutputsToPrune,
+} from "../session/tool-pruning.js"
 import {
   createUsageAnchoredTokenMeter,
   type RequestEnvelope,
@@ -77,6 +81,11 @@ declare module "@deepseek-ai/cordis" {
       turn: number
       reason: TurnEndReason
     }) => void
+    "agent/steer-applied": (payload: {
+      turn: number
+      step: number
+      texts: readonly string[]
+    }) => void
     "agent/compaction-start": (payload: {
       trigger: CompactionPlan["trigger"]
       shadowedCount: number
@@ -119,6 +128,7 @@ export type AgentRunOptions = {
 
 export type AgentOptions = {
   provider: string
+  effort?: ReasoningEffort
   maxSteps?: number
   maxParallelTools?: number
   compaction?: AgentCompactionOptions
@@ -192,6 +202,11 @@ Note: this excerpt may cover only earlier history while newer messages remain in
 Do not answer the user, call tools, or invent facts.
 Return only a concise summary that can be used as context.`
 
+const STEP_BUDGET_WRAPUP_MESSAGE: UserMessage = Object.freeze({
+  role: "user",
+  text: "[Step budget reached] Do not call any more tools. Synthesize and return the best possible final answer or status report based strictly on the evidence and progress gathered so far.",
+})
+
 export class AgentPlugin extends Service {
   static inject = ["llm", "toolRegistry", "prompt", "sessions"]
 
@@ -207,6 +222,7 @@ export class AgentPlugin extends Service {
   private readonly tokenMeter: TokenMeter
   private readonly usageMeter?: UsageAnchoredTokenMeter
   private readonly undoTracker = new TurnUndoTracker()
+  private readonly prunedToolOutputs = new Map<string, { generation: number; ids: Set<string> }>()
 
   constructor(
     ctx: Context,
@@ -433,7 +449,7 @@ export class AgentPlugin extends Service {
     const assembly = this.context.prompt.assemble()
     const envelope = this.requestEnvelope(assembly.system, assembly.tools, session?.sessionId)
     const policy = this.currentCompactionPolicy()
-    const baseMessages = session ? session.messages() : []
+    const baseMessages = session ? this.viewMessages(session) : []
     this.ensureSessionUsageAnchor(session, baseMessages, envelope)
     const messages = overrideMessages ?? baseMessages
 
@@ -547,25 +563,36 @@ export class AgentPlugin extends Service {
     return this.inbox.pending(target)
   }
 
-  /** 执行单步模型推理及对应工具调用（支持流式与非流式）。 */
-  private async step(): Promise<StepResult> {
+  /** 执行单步模型推理及对应工具调用（支持流式与非流式；allowTools=false 用于步数耗尽后的无工具收尾总结）。 */
+  private async step(options: { allowTools?: boolean } = {}): Promise<StepResult> {
     if (this.phase.kind !== "running") {
       throw new Error("agent step requires a running phase")
     }
 
+    const allowTools = options.allowTools ?? true
     const turn = this.phase.turn
     const step = this.phase.step
     this.phase.abort.signal.throwIfAborted()
 
     const assembly = this.context.prompt.assemble()
-    const envelope = this.requestEnvelope(assembly.system, assembly.tools)
-    const messages = await this.prepareMessages(assembly.system, assembly.tools)
+    // 步数耗尽收尾步也保持 system 与 tools 原样不变：
+    // 1) 保留前缀缓存（system + tools schema 不变），同时保持供应商的工具解析器开启以避免裸吐原始调用标签
+    // 2) 通过 tool_choice="none" + 尾部临时 user 提示（不落盘到 Session）强制纯文本汇总
+    const tools = assembly.tools
+    const system = assembly.system
+    const trailingMessages: readonly UserMessage[] = allowTools ? [] : [STEP_BUDGET_WRAPUP_MESSAGE]
+    const envelope = this.requestEnvelope(system, tools)
+    const messages = await this.prepareMessages(system, tools)
     const { reply, sentMessages } = await this.requestReply(
       messages,
-      assembly.tools,
-      assembly.system,
+      tools,
+      system,
       turn,
       step,
+      {
+        ...(allowTools ? {} : { toolChoice: "none" }),
+        trailingMessages,
+      },
     )
     this.phase.abort.signal.throwIfAborted()
 
@@ -581,15 +608,17 @@ export class AgentPlugin extends Service {
     if (reply.finishReason === "content_filter") {
       throw new Error("LLM stopped because of content filtering")
     }
-    if (reply.finishReason === "tool_calls" && !reply.toolCalls?.length) {
+    if (allowTools && reply.finishReason === "tool_calls" && !reply.toolCalls?.length) {
       throw new Error("LLM ended with tool_calls but returned no tool calls")
     }
 
-    // 若因 max-tokens 截断，剥离未完成的 toolCalls，防止会话出现悬空 tool_call_id。
-    const persistedReply: AssistantReply = reply.finishReason === "length" && reply.toolCalls?.length
+    // 若因 max-tokens 截断或无工具收尾步返回了 toolCalls，剥离它们防止悬空 tool_call_id。
+    const stripTools = (!allowTools || reply.finishReason === "length") && Boolean(reply.toolCalls?.length)
+    const persistedReply: AssistantReply = stripTools
       ? {
           role: "assistant",
           text: reply.text,
+          ...(reply.reasoning ? { reasoning: reply.reasoning } : {}),
           ...(reply.usage ? { usage: reply.usage } : {}),
           ...(reply.finishReason ? { finishReason: reply.finishReason } : {}),
         }
@@ -602,11 +631,27 @@ export class AgentPlugin extends Service {
     })
 
     if (persistedReply.finishReason === "length") return { kind: "max-tokens" }
-    if (!persistedReply.toolCalls?.length) return { kind: "completed" }
+    if (!allowTools || !persistedReply.toolCalls?.length) return { kind: "completed" }
 
     await this.executeToolCalls(persistedReply.toolCalls)
 
     return null
+  }
+
+  private prunedIdsFor(session: Session): Set<string> {
+    const generation = session.surfaceGeneration()
+    const cached = this.prunedToolOutputs.get(session.sessionId)
+    if (cached && cached.generation === generation) {
+      return cached.ids
+    }
+    if (cached) {
+      this.prunedToolOutputs.delete(session.sessionId)
+    }
+    return new Set()
+  }
+
+  private viewMessages(session: Session): Message[] {
+    return applyToolOutputPruning(session.messages(), this.prunedIdsFor(session))
   }
 
   private currentCompactionPolicy(): CompactionPolicy {
@@ -621,24 +666,57 @@ export class AgentPlugin extends Service {
     }
   }
 
-  /** 请求模型前按 Token 压力压缩旧 surface。 */
+  /** 请求模型前先尝试工具输出裁剪（Observation Masking），压力仍超阈值再触发全量 LLM 压缩。 */
   private async prepareMessages(
     system: string,
     tools: ReturnType<typeof this.context.prompt.assemble>["tools"],
   ): Promise<Message[]> {
-    if (!this.compactionEnabled) return this.session.messages()
+    const rawMessages = this.session.messages()
+    const prunedIds = this.prunedIdsFor(this.session)
+    const currentView = applyToolOutputPruning(rawMessages, prunedIds)
+    if (!this.compactionEnabled) return currentView
 
     const envelope = this.requestEnvelope(system, tools)
-    this.ensureSessionUsageAnchor(this.session, this.session.messages(), envelope)
-    const plan = this.session.planCompaction(
-      "pressure",
-      this.currentCompactionPolicy(),
+    const policy = this.currentCompactionPolicy()
+    this.ensureSessionUsageAnchor(this.session, currentView, envelope)
+
+    const threshold = Math.floor(policy.contextWindow * policy.thresholdRatio)
+    if (this.tokenMeter.measure(currentView, envelope) < threshold) {
+      return currentView
+    }
+
+    // 阶段 1：优先裁剪受保护尾部之前的旧大段非错误工具输出，零额外 LLM 调用且不丢失已读文件线索。
+    const newlyPruned = selectToolOutputsToPrune(
+      rawMessages,
+      prunedIds,
+      policy,
       this.tokenMeter,
       envelope,
     )
-    if (!plan) return this.session.messages()
+    if (newlyPruned.length > 0) {
+      const candidateIds = new Set(prunedIds)
+      for (const id of newlyPruned) candidateIds.add(id)
+      const candidateView = applyToolOutputPruning(rawMessages, candidateIds)
+      if (this.tokenMeter.measure(candidateView, envelope) < threshold) {
+        this.prunedToolOutputs.set(this.session.sessionId, {
+          generation: this.session.surfaceGeneration(),
+          ids: candidateIds,
+        })
+        return candidateView
+      }
+    }
+
+    // 阶段 2：裁剪仍不足以低于阈值时，降级执行全量 LLM 摘要压缩。
+    const plan = this.session.planCompaction(
+      "pressure",
+      policy,
+      this.tokenMeter,
+      envelope,
+    )
+    if (!plan) return currentView
 
     await this.compact(plan)
+    this.prunedToolOutputs.delete(this.session.sessionId)
     return this.session.messages()
   }
 
@@ -696,23 +774,39 @@ export class AgentPlugin extends Service {
     system: string,
     turn: number,
     step: number,
+    options: {
+      toolChoice?: LlmCallOptions["toolChoice"]
+      trailingMessages?: readonly UserMessage[]
+    } = {},
   ): Promise<{ reply: AssistantReply; sentMessages: Message[] }> {
     if (this.phase.kind !== "running") {
       throw new Error("agent request requires a running phase")
     }
 
-    let messages = initialMessages
+    const trailing = options.trailingMessages ?? []
+    const withTrailing = (base: Message[]): Message[] =>
+      trailing.length > 0 ? [...base, ...trailing] : base
+
+    let messages = withTrailing(initialMessages)
     let retryCount = 0
+    const callOptions: LlmCallOptions | undefined =
+      this.options.effort !== undefined || options.toolChoice !== undefined
+        ? {
+            ...(this.options.effort !== undefined ? { effort: this.options.effort } : {}),
+            ...(options.toolChoice !== undefined ? { toolChoice: options.toolChoice } : {}),
+          }
+        : undefined
     while (true) {
       try {
         const reply = this.context.llm.supportsStream(this.options.provider)
-          ? await this.streamReply(messages, tools, system)
+          ? await this.streamReply(messages, tools, system, callOptions)
           : await this.context.llm.request(
               this.options.provider,
               messages,
               tools,
               this.phase.abort.signal,
               system,
+              callOptions,
             )
         return { reply, sentMessages: messages }
       } catch (error) {
@@ -741,7 +835,7 @@ export class AgentPlugin extends Service {
         this.phase.abort.signal.throwIfAborted()
         if (action?.kind !== "retry") throw normalizeLlmError(error)
         retryCount += 1
-        messages = this.session.messages()
+        messages = withTrailing(this.session.messages())
       }
     }
   }
@@ -797,6 +891,7 @@ export class AgentPlugin extends Service {
     messages: Message[],
     tools: ReturnType<typeof this.context.prompt.assemble>["tools"],
     system: string,
+    callOptions?: LlmCallOptions,
   ): Promise<AssistantReply> {
     if (this.phase.kind !== "running") {
       throw new Error("stream reply requires a running phase")
@@ -814,6 +909,7 @@ export class AgentPlugin extends Service {
       tools,
       signal,
       system,
+      callOptions,
     )) {
       signal.throwIfAborted()
       emitSafelyFrom(this.context, this, "agent/assistant-delta", delta)
@@ -929,7 +1025,7 @@ export class AgentPlugin extends Service {
     let reason: TurnEndReason = { kind: "completed" }
     let target: InboxTarget = "next-turn"
     let finished = false
-    const maxSteps = this.options.maxSteps ?? 32
+    const maxSteps = this.options.maxSteps ?? 64
 
     await this.session.append({ type: "turn/start", data: { turn } })
     this.undoTracker.beginTurn(this.session.sessionId, turn)
@@ -969,6 +1065,13 @@ export class AgentPlugin extends Service {
             surfaceOp: "append",
           })
         }
+        if (count > 0 && decision.messages.length > 0) {
+          emitSafelyFrom(this.context, this, "agent/steer-applied", {
+            turn,
+            step,
+            texts: decision.messages.map((m) => m.text),
+          })
+        }
 
         phase.step = step
         await this.session.append({ type: "step/start", data: { turn, step } })
@@ -993,12 +1096,28 @@ export class AgentPlugin extends Service {
       }
 
       if (!finished) {
-        throw new Error(`Agent exceeded maximum steps: ${maxSteps}`)
+        // 步数耗尽时不直接抛错丢弃进展：补 1 步（tool_choice="none" + 尾部临时 user 提示）强制基于已有信息汇总收尾。
+        phase.abort.signal.throwIfAborted()
+        const wrapUpStep = phase.step + 1
+        phase.step = wrapUpStep
+        await this.session.append({ type: "step/start", data: { turn, step: wrapUpStep } })
+        let wrapResult: StepResult
+        try {
+          wrapResult = await this.step({ allowTools: false })
+        } finally {
+          await this.session.append({ type: "step/end", data: { turn, step: wrapUpStep } }).catch(() => undefined)
+        }
+        reason = wrapResult?.kind === "max-tokens"
+          ? wrapResult
+          : { kind: "completed", stepBudgetReached: true }
+        finished = true
       }
 
       return this.pending("next-turn") > 0
     } catch (error) {
       if (phase.abort.signal.aborted) {
+        // 中止本轮时丢弃尚未消费的本轮中途 steer，避免泄漏到下一轮新对话。
+        this.inbox.discard("next-step")
         reason = {
           kind: "aborted",
           reason: String(phase.abort.signal.reason ?? "aborted"),

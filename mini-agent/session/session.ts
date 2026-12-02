@@ -42,7 +42,7 @@ export type SurfaceOp =
     }
 
 export type TurnEndReason =
-  | { kind: "completed" }
+  | { kind: "completed"; stepBudgetReached?: boolean }
   | { kind: "blocked"; reason: string }
   | { kind: "aborted"; reason: string }
   | { kind: "max-tokens" }
@@ -1140,7 +1140,9 @@ function isTurnEnd(data: unknown): boolean {
   if (!end.reason || typeof end.reason !== "object") return false
 
   const reason = end.reason as Record<string, unknown>
-  if (reason.kind === "completed") return true
+  if (reason.kind === "completed") {
+    return reason.stepBudgetReached === undefined || typeof reason.stepBudgetReached === "boolean"
+  }
   if (reason.kind === "blocked") return typeof reason.reason === "string"
   if (reason.kind === "max-tokens") return true
   if (reason.kind === "aborted") return typeof reason.reason === "string"

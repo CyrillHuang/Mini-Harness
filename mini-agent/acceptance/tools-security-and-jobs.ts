@@ -1,5 +1,6 @@
 import "./isolated-home.js"
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
+import assert from "node:assert/strict"
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Context } from "@deepseek-ai/cordis"
@@ -7,6 +8,7 @@ import { JobService } from "../jobs/service.js"
 import { PromptService } from "../prompt/service.js"
 import { approvalPlugin } from "../tools/approval.js"
 import { basicToolsPlugin } from "../tools/basic.js"
+import { createGlobTool, createGrepTool } from "../tools/explore.js"
 import { toolPolicyPlugin } from "../tools/policy.js"
 import { toolRegistryPlugin } from "../tools/registry.js"
 import { workspaceGuardPlugin } from "../tools/workspace-guard.js"
@@ -151,6 +153,120 @@ try {
   removeAllow()
   if (!timedOut.isError || !timedOut.text.includes("timed out")) {
     throw new Error(`bash timeout did not trigger: ${JSON.stringify(timedOut)}`)
+  }
+
+  // 8. .gitignore awareness in JS fallback (root + nested + !negation + anchored + dir-only + subdir ancestor rules)
+  const giDir = await mkdtemp(join(tmpdir(), "mini-agent-gitignore-"))
+  try {
+    await mkdir(join(giDir, ".next"), { recursive: true })
+    await mkdir(join(giDir, ".venv/lib"), { recursive: true })
+    await mkdir(join(giDir, "cache"), { recursive: true })
+    await mkdir(join(giDir, "src/generated"), { recursive: true })
+
+    await writeFile(
+      join(giDir, ".gitignore"),
+      [
+        "# Build & env artifacts",
+        ".next/",
+        ".venv/",
+        "*.log",
+        "!important.log",
+        "/root-only.txt",
+        "cache/",
+        "",
+      ].join("\n"),
+      "utf8",
+    )
+    await writeFile(join(giDir, "src/.gitignore"), "generated/*.ts\n", "utf8")
+
+    await writeFile(join(giDir, ".next/bundle.ts"), "const NEEDLE = 'ignored-next'\n", "utf8")
+    await writeFile(join(giDir, ".venv/lib/mod.ts"), "const NEEDLE = 'ignored-venv'\n", "utf8")
+    await writeFile(join(giDir, "debug.log"), "NEEDLE in ignored log\n", "utf8")
+    await writeFile(join(giDir, "important.log"), "NEEDLE in negated log\n", "utf8")
+    await writeFile(join(giDir, "root-only.txt"), "NEEDLE in root-only\n", "utf8")
+    await writeFile(join(giDir, "src/root-only.txt"), "NEEDLE in nested non-ignored\n", "utf8")
+    await writeFile(join(giDir, "cache/item.ts"), "NEEDLE in ignored cache dir\n", "utf8")
+    await writeFile(join(giDir, "src/cache"), "NEEDLE in regular file named cache\n", "utf8")
+    await writeFile(join(giDir, "src/app.ts"), "const NEEDLE = 'real-source'\n", "utf8")
+    await writeFile(join(giDir, "src/sub.log"), "NEEDLE in nested log ignored by root\n", "utf8")
+    await writeFile(join(giDir, "src/generated/auto.ts"), "const NEEDLE = 'nested-ignored'\n", "utf8")
+
+    const jsGlob = createGlobTool({ ripgrepBin: false })
+    const jsGrep = createGrepTool({ ripgrepBin: false })
+
+    const globAll = String(await jsGlob.execute({ pattern: "**/*" }, undefined, giDir))
+    assert.ok(globAll.includes("src/app.ts"), "real source file must be matched")
+    assert.ok(globAll.includes("important.log"), "!important.log negation must un-ignore file")
+    assert.ok(globAll.includes("src/root-only.txt"), "anchored /root-only.txt must not ignore nested file")
+    assert.ok(globAll.includes("src/cache"), "dir-only cache/ must not ignore regular file")
+    assert.ok(!globAll.includes(".next/"), ".next/ must be ignored")
+    assert.ok(!globAll.includes(".venv/"), ".venv/ must be ignored")
+    assert.ok(!globAll.includes("debug.log"), "*.log must be ignored")
+    assert.ok(!globAll.split("\n").includes("root-only.txt"), "anchored /root-only.txt must be ignored at root")
+    assert.ok(!globAll.includes("cache/item.ts"), "cache/ directory must be ignored")
+    assert.ok(!globAll.includes("src/sub.log"), "root *.log must apply in subdirectories")
+    assert.ok(!globAll.includes("src/generated/auto.ts"), "nested src/.gitignore must ignore generated/*.ts")
+
+    const grepRoot = String(await jsGrep.execute({ pattern: "NEEDLE" }, undefined, giDir))
+    assert.ok(grepRoot.includes("src/app.ts:1:"))
+    assert.ok(grepRoot.includes("important.log:1:"))
+    assert.ok(grepRoot.includes("src/root-only.txt:1:"))
+    assert.ok(grepRoot.includes("src/cache:1:"))
+    assert.ok(!grepRoot.includes(".next/"))
+    assert.ok(!grepRoot.includes("debug.log"))
+    assert.ok(!grepRoot.includes("src/generated/auto.ts"))
+
+    // Searching inside a subdirectory must still inherit root .gitignore rules
+    const grepSub = String(await jsGrep.execute({ pattern: "NEEDLE", path: "src" }, undefined, giDir))
+    assert.ok(grepSub.includes("src/app.ts:1:"))
+    assert.ok(!grepSub.includes("src/sub.log"), "subdir search must inherit root .gitignore *.log")
+    assert.ok(!grepSub.includes("src/generated/auto.ts"), "subdir search must apply src/.gitignore")
+
+    // 9. Ripgrep fast-path (mock rg executable) + -- flag safety + graceful fallback on exit code 2
+    const fakeRg = join(giDir, "fake-rg.mjs")
+    const argsLog = join(giDir, "rg-args.json")
+    await writeFile(
+      fakeRg,
+      [
+        `#!${process.execPath}`,
+        `import { writeFileSync } from "node:fs"`,
+        `const args = process.argv.slice(2)`,
+        `if (args.includes("--version")) { console.log("ripgrep 14.1.0"); process.exit(0) }`,
+        `writeFileSync(${JSON.stringify(argsLog)}, JSON.stringify(args))`,
+        `if (args.includes("--files")) { console.log("src/app.ts\\nsrc/other.md"); process.exit(0) }`,
+        `const dashIdx = args.indexOf("--")`,
+        `const pat = dashIdx >= 0 ? args[dashIdx + 1] : ""`,
+        `if (pat === "NO_MATCH_SENTINEL") process.exit(1)`,
+        `if (pat === "FORCE_FALLBACK") process.exit(2)`,
+        `console.log("src/app.ts:1:const NEEDLE = 'from-rg'")`,
+        `process.exit(0)`,
+      ].join("\n"),
+      "utf8",
+    )
+    await chmod(fakeRg, 0o755)
+
+    const rgGlob = createGlobTool({ ripgrepBin: fakeRg })
+    const rgGrep = createGrepTool({ ripgrepBin: fakeRg })
+
+    const rgGlobOut = String(await rgGlob.execute({ pattern: "**/*.ts" }, undefined, giDir))
+    assert.equal(rgGlobOut, "src/app.ts", "rg glob must filter --files output with compileGlob")
+
+    const rgGrepOut = String(await rgGrep.execute({ pattern: "-flag-like" }, undefined, giDir))
+    assert.equal(rgGrepOut, "src/app.ts:1: const NEEDLE = 'from-rg'")
+    const recordedArgs = JSON.parse(await readFile(argsLog, "utf8")) as string[]
+    assert.ok(recordedArgs.includes("--no-require-git"), "rg must pass --no-require-git for non-git workspaces")
+    const sepIdx = recordedArgs.indexOf("--")
+    assert.ok(sepIdx >= 0 && recordedArgs[sepIdx + 1] === "-flag-like", "rg must isolate pattern after --")
+
+    const rgNoMatch = String(await rgGrep.execute({ pattern: "NO_MATCH_SENTINEL" }, undefined, giDir))
+    assert.equal(rgNoMatch, "No matches found.", "rg exit code 1 must return No matches found.")
+
+    // Exit code 2 must gracefully fall back to pure-JS search
+    await writeFile(join(giDir, "src/app.ts"), "const FORCE_FALLBACK = true\n", "utf8")
+    const rgFallback = String(await rgGrep.execute({ pattern: "FORCE_FALLBACK" }, undefined, giDir))
+    assert.ok(rgFallback.includes("src/app.ts:1: const FORCE_FALLBACK = true"), "rg exit code 2 must fall back to JS grep")
+  } finally {
+    await rm(giDir, { recursive: true, force: true })
   }
 
   await ctx.fiber.dispose()

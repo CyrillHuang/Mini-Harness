@@ -53,8 +53,8 @@ export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
   },
   {
     name: "/effort",
-    usage: "/effort [off|low|high|max]",
-    description: "Switch reasoning effort (off, low, high, max)",
+    usage: "/effort [off|low|medium|high|max]",
+    description: "Switch reasoning effort (off, low, medium, high, max)",
   },
   {
     name: "/mode",

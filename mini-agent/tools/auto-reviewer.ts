@@ -19,7 +19,7 @@ export type FastReviewModel = (
 ) => Promise<string>
 
 const AUTO_REVIEW_SYSTEM_PROMPT = [
-  "You are a strict security reviewer for a terminal coding agent running directly on the user's machine (bash has no OS sandbox).",
+  "You are a strict security reviewer for a terminal coding agent running on the user's machine (treat every command cautiously even when an OS sandbox is enabled).",
   "Decide whether the proposed tool call is safe to run automatically without asking the user.",
   "",
   "Respond with ONLY a valid JSON object (no markdown fences, no extra text):",
