@@ -11,6 +11,9 @@ importers:
       '@deepseek-ai/cordis':
         specifier: 4.0.2
         version: 4.0.2
+      marked:
+        specifier: ^18.4.0
+        version: 18.4.0
     devDependencies:
       '@types/node':
         specifier: ^26.2.0
@@ -331,6 +334,11 @@ packages:
     engines: {node: ^8.16.0 || ^10.6.0 || >=11.0.0}
     os: [darwin]
 
+  marked@18.4.0:
+    resolution: {integrity: sha512-evbvoaiBPFO2lk2kSkIbrwjPMuX/HjKyefPdZbtwccsJWY91xlLF/SzB5hRsAOwStztmKC09i+IGsUcTYMt//A==}
+    engines: {node: '>= 20'}
+    hasBin: true
+
   tsx@4.23.12:
     resolution: {integrity: sha512-FDf4L4sYzKtzWYhU/Xm0AQFdTjdIxNo9ElTf2mxXM6k8YMHXzYUe4yODVaXP4V9uMFbVg8c0qyBccK2OOxb45Q==}
     engines: {node: '>=18.0.0'}
@@ -528,6 +536,8 @@ snapshots:
 
   fsevents@2.3.3:
     optional: true
+
+  marked@18.4.0: {}
 
   tsx@4.23.12:
     dependencies:

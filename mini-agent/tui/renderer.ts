@@ -1,26 +1,38 @@
 import type { ContextUsageSnapshot } from "../agent/service.js"
+import type { SessionHistoryItem } from "../session/history.js"
 import type { SubagentTraceSnapshot } from "../subagents/types.js"
 import { suggestAllowRule } from "../tools/permission-rules.js"
+import {
+  isUnifiedDiffResult,
+  parseDiffStatsFromResult,
+  renderInlineDiff,
+} from "./diff-view.js"
+import { renderMarkdownLines } from "./markdown.js"
 import { thinkingToggleId, type TuiState } from "./state.js"
 import { displayWidth, fitDisplayWidth, layoutInputLines, wrapLine, writeFrame } from "./terminal.js"
 import type { TuiTheme } from "./theme.js"
-import type { Message, ToolCall, ToolResult } from "../types.js"
+import type { ToolCall, ToolResult } from "../types.js"
 
+const COLLAPSED_DIFF_PREVIEW_LINES = 8
+const APPROVAL_DIFF_PREVIEW_LINES = 10
 const SUBAGENT_RESULT_PREVIEW_LINES = 4
+const SUBAGENT_DIFF_PREVIEW_LINES = 10
 const SUBAGENT_ERROR_PREVIEW_LINES = 8
 const LIVE_THINKING_TAIL_LINES = 12
 
 /** 根据状态绘制内容区和固定底部操作栏。 */
 export class TuiRenderer {
   private cachedContent?: {
-    messages: readonly Message[]
+    history: readonly SessionHistoryItem[]
     pendingUserText: string
     pendingText: string
     pendingReasoning: string
     running: boolean
     reason: TuiState["reason"]
     notice: string | undefined
+    compactingNotice: string | undefined
     approval: TuiState["approval"]
+    approvalPreviewDiff: string | undefined
     approvalQueueSize: number
     approvalInput: string
     approvalDecisions: string
@@ -43,78 +55,166 @@ export class TuiRenderer {
     const columns = this.columns()
     const totalRows = this.rows()
     const lines = this.contentLines(state)
-    const separator = this.theme.muted("─".repeat(Math.max(1, columns)))
 
     const slashMatches = state.activeSlashCommands()
     const maxInputRows = Math.max(1, Math.min(8, Math.floor(totalRows / 2)))
-    const inputLayout = layoutInputLines(state.input, state.cursor, columns, maxInputRows)
+    const innerColumns = Math.max(4, columns - 4)
+    const inputLayout = layoutInputLines(
+      state.input,
+      state.cursor,
+      innerColumns,
+      maxInputRows,
+      "❯ ",
+      "  ",
+    )
     let footer: string[]
     let cursorRowOffset: number
     let cursorColumn: number
 
     if (state.approval) {
       const suggested = suggestAllowRule(state.approval.toolName, state.approval.arguments)
-      const approvalHint = suggested
-        ? "Ctrl+E expand  Y allow once  A always allow  N reject  Esc / Ctrl+C cancel"
-        : "Ctrl+E expand  Y + Enter allow once  N + Enter reject  Esc / Ctrl+C cancel"
-      footer = [
-        this.theme.warning(
-          fitDisplayWidth(approvalHint, columns).trimEnd(),
-        ),
-        separator,
-        "> " + state.approvalInput,
-        separator,
-      ]
-      cursorRowOffset = 3
-      cursorColumn = Math.min(columns, 3 + displayWidth(state.approvalInput))
+      const approvalHints: ReadonlyArray<[string, string]> = suggested
+        ? [
+            ["Y", "allow"],
+            ["A", "always"],
+            ["N", "reject"],
+            ["Ctrl+E", "diff"],
+            ["Esc", "cancel"],
+          ]
+        : [
+            ["Y+Enter", "allow"],
+            ["N+Enter", "reject"],
+            ["Ctrl+E", "diff"],
+            ["Esc", "cancel"],
+          ]
+      const topBorder = buildComposerTopBorder(
+        columns,
+        this.theme,
+        { text: "Approval", paint: this.theme.borderAccent },
+        approvalHints,
+        this.theme.borderAccent,
+      )
+      const promptRaw = "❯ "
+      const inputRaw = state.approvalInput
+      const placeholderRaw = inputRaw
+        ? ""
+        : suggested
+          ? "Press y / a / n, then Enter"
+          : "Press y or n, then Enter"
+      const innerAvail = Math.max(0, columns - 4 - displayWidth(promptRaw))
+      const shownPlaceholder = placeholderRaw
+        ? fitDisplayWidth(placeholderRaw, innerAvail).trimEnd()
+        : ""
+      const usedInner = displayWidth(promptRaw) + displayWidth(inputRaw || shownPlaceholder)
+      const rightPad = " ".repeat(Math.max(0, columns - 4 - usedInner))
+      const middleRow =
+        this.theme.borderAccent("│ ")
+        + this.theme.borderAccent(promptRaw)
+        + (inputRaw
+          ? this.theme.inputText(inputRaw)
+          : this.theme.placeholder(shownPlaceholder))
+        + rightPad
+        + this.theme.borderAccent(" │")
+      const bottomBorder = this.theme.borderAccent(
+        "╰" + "─".repeat(Math.max(0, columns - 2)) + "╯",
+      )
+      footer = [topBorder, middleRow, bottomBorder]
+      cursorRowOffset = 2
+      cursorColumn = Math.min(Math.max(1, columns - 2), 5 + displayWidth(state.approvalInput))
     } else if (slashMatches.length > 0) {
       const selectedIdx = Math.max(0, Math.min(state.slashMenuIndex, slashMatches.length - 1))
       state.slashMenuIndex = selectedIdx
-      const maxMenuItems = Math.max(1, Math.min(8, totalRows - 5 - inputLayout.lines.length))
+      const maxMenuItems = Math.max(1, Math.min(8, totalRows - 4 - inputLayout.lines.length))
       const startIdx = Math.max(0, Math.min(selectedIdx, slashMatches.length - maxMenuItems))
       const visibleCmds = slashMatches.slice(startIdx, startIdx + maxMenuItems)
-      const nameColWidth = Math.max(14, ...SLASH_NAME_WIDTHS(visibleCmds)) + 2
+      const nameColWidth = Math.max(13, ...SLASH_NAME_WIDTHS(visibleCmds)) + 2
 
       const menuLines = visibleCmds.map((cmd, offset) => {
         const isSelected = startIdx + offset === selectedIdx
-        const marker = isSelected ? "> " : "  "
         const paddedName = cmd.name.padEnd(nameColWidth, " ")
-        const raw = ` ${marker}${paddedName}${cmd.description}`
+        const prefixWidth = 3 + displayWidth(paddedName)
+        const availDesc = Math.max(0, columns - prefixWidth - 1)
+        const desc = fitDisplayWidth(cmd.description, availDesc).trimEnd()
+        const used = prefixWidth + displayWidth(desc)
+        const trailingPad = " ".repeat(Math.max(0, columns - used))
         if (isSelected) {
-          return this.theme.selected(
-            this.theme.assistant(` ${marker}${paddedName}`) +
-            fitDisplayWidth(cmd.description, Math.max(0, columns - displayWidth(` ${marker}${paddedName}`))),
-          )
+          return this.theme.menuSelectedRow(" ▎ ", paddedName, desc, trailingPad)
         }
-        return fitDisplayWidth(raw, columns)
+        return "   " + this.theme.menuCmd(paddedName) + this.theme.subtle(desc)
       })
       const remaining = slashMatches.length - (startIdx + visibleCmds.length)
       if (remaining > 0) {
-        menuLines.push(this.theme.muted(`   ↓ ${remaining} more`))
+        menuLines.push(this.theme.subtle(`   ↓ ${remaining} more`))
       }
 
+      const menuHints: ReadonlyArray<[string, string]> = [
+        ["↑↓", "navigate"],
+        ["Tab", "complete"],
+        ["Enter", "run"],
+        ["Esc", "close"],
+      ]
+      const topBorder = buildComposerTopBorder(
+        columns,
+        this.theme,
+        { text: `Commands ${selectedIdx + 1}/${slashMatches.length}`, paint: this.theme.tool },
+        menuHints,
+        this.theme.border,
+      )
+      const boxedInput = this.renderBoxedInputRows(inputLayout.lines, state, columns)
+      const bottomBorder = this.theme.border(
+        "╰" + "─".repeat(Math.max(0, columns - 2)) + "╯",
+      )
+
       footer = [
-        separator,
-        ...inputLayout.lines,
-        separator,
+        topBorder,
+        ...boxedInput,
+        bottomBorder,
         ...menuLines,
       ]
       cursorRowOffset = 2 + inputLayout.cursorRow
-      cursorColumn = inputLayout.cursorCol
+      cursorColumn = Math.min(Math.max(1, columns - 2), 2 + inputLayout.cursorCol)
     } else {
+      const idleHints: ReadonlyArray<[string, string]> = state.running
+        ? [["Ctrl+C", "stop"], ["Up/Down", "scroll"]]
+        : [
+            ["Tab", "focus"],
+            ["Ctrl+E", "expand"],
+            ["Shift+Enter", "newline"],
+            ["Esc", "sessions"],
+            ["/help", "commands"],
+          ]
+      const leftBadge = state.compactingNotice
+        ? {
+            text: state.compactingNotice.startsWith("Compacting")
+              ? "● Compacting context…"
+              : "● Auto-compacting context…",
+            paint: this.theme.borderAccent,
+          }
+        : state.running
+          ? { text: "● working…", paint: this.theme.tool }
+          : undefined
+      const topBorder = buildComposerTopBorder(
+        columns,
+        this.theme,
+        leftBadge,
+        idleHints,
+        this.theme.border,
+      )
+      const boxedInput = this.renderBoxedInputRows(inputLayout.lines, state, columns)
+      const bottomBorder = this.theme.border(
+        "╰" + "─".repeat(Math.max(0, columns - 2)) + "╯",
+      )
+
       footer = [
-        this.theme.muted(
-          fitDisplayWidth("Tab tools  Ctrl+E expand  Enter submit  Up/Down scroll  Ctrl+C cancel  Esc sessions  /help commands", columns).trimEnd(),
-        ),
-        separator,
-        ...inputLayout.lines,
-        separator,
+        topBorder,
+        ...boxedInput,
+        bottomBorder,
       ]
       if (state.contextUsage) {
         footer.push(formatContextStatusBar(state.contextUsage, columns, this.theme))
       }
-      cursorRowOffset = 3 + inputLayout.cursorRow
-      cursorColumn = inputLayout.cursorCol
+      cursorRowOffset = 2 + inputLayout.cursorRow
+      cursorColumn = Math.min(Math.max(1, columns - 2), 2 + inputLayout.cursorCol)
     }
 
     const height = Math.max(1, totalRows - footer.length)
@@ -138,14 +238,16 @@ export class TuiRenderer {
     const startedToolIds = [...state.startedToolIds].sort().join("\0")
     const cached = this.cachedContent
     if (cached
-      && cached.messages === state.messages
+      && cached.history === state.history
       && cached.pendingUserText === state.pendingUserText
       && cached.pendingText === state.pendingText
       && cached.pendingReasoning === state.pendingReasoning
       && cached.running === state.running
       && cached.reason === state.reason
       && cached.notice === state.notice
+      && cached.compactingNotice === state.compactingNotice
       && cached.approval === state.approval
+      && cached.approvalPreviewDiff === state.approval?.previewDiff
       && cached.approvalQueueSize === state.approvalQueueSize
       && cached.approvalInput === state.approvalInput
       && cached.approvalDecisions === approvalDecisions
@@ -159,14 +261,16 @@ export class TuiRenderer {
 
     const lines = this.contentBlocks(state).flat()
     this.cachedContent = {
-      messages: state.messages,
+      history: state.history,
       pendingUserText: state.pendingUserText,
       pendingText: state.pendingText,
       pendingReasoning: state.pendingReasoning,
       running: state.running,
       reason: state.reason,
       notice: state.notice,
+      compactingNotice: state.compactingNotice,
       approval: state.approval,
+      approvalPreviewDiff: state.approval?.previewDiff,
       approvalQueueSize: state.approvalQueueSize,
       approvalInput: state.approvalInput,
       approvalDecisions,
@@ -181,21 +285,28 @@ export class TuiRenderer {
   }
 
   private contentBlocks(state: TuiState): string[][] {
-    const resultByCall = new Map(
-      state.messages
-        .filter((message) => message.role === "tool")
-        .map((message) => [message.toolCallId, message] as const),
-    )
+    const resultByCall = new Map<string, ToolResult>()
+    for (const item of state.history) {
+      if (item.kind === "message" && item.message.role === "tool") {
+        resultByCall.set(item.message.toolCallId, item.message)
+      }
+    }
     const blocks: string[][] = []
     let assistantBlock: string[] | undefined
     let assistantStarted = false
-    for (let messageIndex = 0; messageIndex < state.messages.length; messageIndex += 1) {
-      const message = state.messages[messageIndex]!
+    for (let itemIndex = 0; itemIndex < state.history.length; itemIndex += 1) {
+      const item = state.history[itemIndex]!
+      if (item.kind === "compaction") {
+        if (blocks.length > 0) blocks.push([""])
+        blocks.push(this.renderCompactionBlock(item.id, item.summary, state))
+        assistantBlock = undefined
+        assistantStarted = false
+        continue
+      }
+      const message = item.message
       if (message.role === "user") {
-        blocks.push([
-          this.theme.warning("user:"),
-          ...this.wrapBlock(message.text),
-        ])
+        if (blocks.length > 0) blocks.push([""])
+        blocks.push(this.renderUserBlock(message.text))
         assistantBlock = undefined
         assistantStarted = false
       } else if (message.role === "assistant") {
@@ -206,14 +317,13 @@ export class TuiRenderer {
         if (!assistantStarted && (hasReasoning || hasText || hasTools || hasUsage)) {
           assistantBlock = []
           blocks.push(assistantBlock)
-          if (hasReasoning || hasText || hasTools) assistantBlock.push(this.theme.assistant("assistant:"))
         }
         if (hasReasoning || hasText || hasTools || hasUsage) {
           assistantStarted = true
         }
         if (!assistantBlock) continue
         if (hasReasoning && message.reasoning) {
-          const toggleId = thinkingToggleId(messageIndex)
+          const toggleId = thinkingToggleId(itemIndex)
           const expanded = state.expandedTools.has(toggleId)
           const focused = state.focusedToolId === toggleId
           const trimmed = message.reasoning.trim()
@@ -229,7 +339,9 @@ export class TuiRenderer {
             this.pushMutedIndented(assistantBlock, trimmed)
           }
         }
-        if (hasText) assistantBlock.push(...this.wrapBlock(message.text))
+        if (hasText) {
+          assistantBlock.push(...renderMarkdownLines(message.text, this.columns(), this.theme))
+        }
         for (const call of message.toolCalls ?? []) {
           const result = resultByCall.get(call.id)
           const outcome = state.approvalDecisions.get(call.id)
@@ -258,18 +370,40 @@ export class TuiRenderer {
             continue
           }
 
-          const marker = (expanded ? "v" : ">") + " tool: " + call.name
-          const toolLine = marker + " [" + status + "]"
+          const toolLabel = "tool: " + call.name
+          const markerPlain = "● " + toolLabel
+          const maxDetailWidth = Math.max(
+            0,
+            this.columns() - displayWidth(markerPlain) - status.length - 5,
+          )
+          const headerDetail = buildToolHeaderDetail(call, result, maxDetailWidth)
+          const toolLine = markerPlain
+            + (headerDetail.plain ? " " + headerDetail.plain : "")
+            + " [" + status + "]"
+          const paintedDot = this.paintStatusDot(status)
+          const paintedDetail = headerDetail.plain
+            ? " " + this.paintToolHeaderDetail(headerDetail)
+            : ""
           if (focused) {
             const width = this.columns()
             const padding = Math.max(0, width - displayWidth(toolLine))
-            const selectedLine = this.theme.tool(marker)
+            const selectedLine = paintedDot
+              + " "
+              + this.theme.tool(toolLabel)
+              + paintedDetail
               + " "
               + this.theme.muted("[" + status + "]")
               + " ".repeat(padding)
             assistantBlock.push(this.theme.selected(selectedLine))
           } else {
-            assistantBlock.push(this.theme.tool(marker) + " " + this.theme.muted("[" + status + "]"))
+            assistantBlock.push(
+              paintedDot
+              + " "
+              + this.theme.tool(toolLabel)
+              + paintedDetail
+              + " "
+              + this.theme.muted("[" + status + "]"),
+            )
           }
           if (outcome && outcome !== "allowed-once") {
             const paint = outcome === "rejected" || outcome === "cancelled"
@@ -277,12 +411,33 @@ export class TuiRenderer {
               : this.theme.error
             assistantBlock.push(...this.wrapBlock("Approval " + outcome).map(paint))
           }
-          if (expanded) {
+          const hasFileDiff =
+            (call.name === "edit" || call.name === "write") &&
+            result !== undefined &&
+            !result.isError &&
+            isUnifiedDiffResult(result.text)
+          if (hasFileDiff && result) {
+            assistantBlock.push(
+              ...renderInlineDiff(result.text, this.theme, {
+                columns: this.columns(),
+                indent: "  ",
+                ...(expanded
+                  ? {}
+                  : {
+                      maxLines: COLLAPSED_DIFF_PREVIEW_LINES,
+                      expandHint: "Ctrl+E to expand",
+                    }),
+              }),
+            )
+          } else if (expanded) {
             assistantBlock.push(...this.wrapBlock(call.arguments))
             if (result) {
-              const paint = result.isError ? this.theme.error : this.theme.result
-              // 先折行再逐行着色，防止 ANSI 颜色跨行泄漏。
-              assistantBlock.push(...this.wrapBlock(result.text).map(paint))
+              if (result.isError) {
+                // 先折行再逐行着色，防止 ANSI 颜色跨行泄漏。
+                assistantBlock.push(...this.wrapBlock(result.text).map(this.theme.error))
+              } else {
+                assistantBlock.push(...this.wrapBlock(result.text))
+              }
             }
           }
         }
@@ -298,10 +453,8 @@ export class TuiRenderer {
       }
     }
     if (state.pendingUserText) {
-      blocks.push([
-        this.theme.warning("user:"),
-        ...this.wrapBlock(state.pendingUserText),
-      ])
+      if (blocks.length > 0) blocks.push([""])
+      blocks.push(this.renderUserBlock(state.pendingUserText))
       assistantBlock = undefined
       assistantStarted = false
     }
@@ -309,7 +462,7 @@ export class TuiRenderer {
     const hasPendingText = Boolean(state.pendingText.trim())
     if (hasPendingReasoning || hasPendingText) {
       if (!assistantStarted) {
-        assistantBlock = [this.theme.assistant("assistant:")]
+        assistantBlock = []
         blocks.push(assistantBlock)
         assistantStarted = true
       }
@@ -318,8 +471,11 @@ export class TuiRenderer {
         this.pushMutedIndented(assistantBlock, state.pendingReasoning.trim(), LIVE_THINKING_TAIL_LINES)
       }
       if (hasPendingText && assistantBlock) {
-        assistantBlock.push(...this.wrapBlock(state.pendingText))
+        assistantBlock.push(...renderMarkdownLines(state.pendingText, this.columns(), this.theme))
       }
+    }
+    if (state.compactingNotice) {
+      blocks.push([this.theme.borderAccent(`● ${state.compactingNotice}`)])
     }
     if (!state.running) {
       if (state.notice) blocks.push(this.wrapBlock(state.notice).map(this.theme.warning))
@@ -336,7 +492,21 @@ export class TuiRenderer {
         this.theme.warning(`Approval required${queueHint}: ${origin}${state.approval.toolName}`),
         ...this.wrapBlock(state.approval.reason).map(this.theme.muted),
       ]
-      if (state.approval.arguments) {
+      if (state.approval.previewDiff) {
+        const approvalExpanded = state.expandedTools.has(state.approval.callId)
+        approvalBlock.push(
+          ...renderInlineDiff(state.approval.previewDiff, this.theme, {
+            columns: this.columns(),
+            indent: "  ",
+            ...(approvalExpanded
+              ? {}
+              : {
+                  maxLines: APPROVAL_DIFF_PREVIEW_LINES,
+                  expandHint: "Ctrl+E to expand",
+                }),
+          }),
+        )
+      } else if (state.approval.arguments) {
         approvalBlock.push(...this.wrapBlock(state.approval.arguments.slice(0, 400)))
       }
       const suggested = suggestAllowRule(state.approval.toolName, state.approval.arguments)
@@ -362,19 +532,29 @@ export class TuiRenderer {
     const parsed = parseDelegateArgs(call.arguments)
     const subagentName = trace?.name ?? parsed.name ?? "Subagent"
     const summaryLabel = formatSubagentStatus(status, trace)
-    const marker = (expanded ? "v" : ">") + " subagent: " + subagentName
-    const toolLine = marker + " [" + summaryLabel + "]"
+    const effectiveStatus = trace?.status ?? status
+    const subagentLabel = "subagent: " + subagentName
+    const toolLine = "● " + subagentLabel + " [" + summaryLabel + "]"
+    const paintedDot = this.paintStatusDot(effectiveStatus)
 
     if (focused) {
       const width = this.columns()
       const padding = Math.max(0, width - displayWidth(toolLine))
-      const selectedLine = this.theme.tool(marker)
+      const selectedLine = paintedDot
+        + " "
+        + this.theme.tool(subagentLabel)
         + " "
         + this.theme.muted("[" + summaryLabel + "]")
         + " ".repeat(padding)
       target.push(this.theme.selected(selectedLine))
     } else {
-      target.push(this.theme.tool(marker) + " " + this.theme.muted("[" + summaryLabel + "]"))
+      target.push(
+        paintedDot
+        + " "
+        + this.theme.tool(subagentLabel)
+        + " "
+        + this.theme.muted("[" + summaryLabel + "]"),
+      )
     }
 
     if (outcome && outcome !== "allowed-once") {
@@ -432,8 +612,12 @@ export class TuiRenderer {
       if (!hasText && !hasTools) continue
 
       if (hasText) {
-        pushNested("assistant:", this.theme.assistant)
-        pushNested(msg.text, undefined, "  ")
+        const subIndent = "  "
+        const subWidth = Math.max(8, this.columns() - displayWidth("  │ " + subIndent))
+        const subPrefix = this.theme.muted("  │ ") + subIndent
+        for (const mdLine of renderMarkdownLines(msg.text, subWidth, this.theme)) {
+          target.push(subPrefix + mdLine)
+        }
       }
       for (const subCall of msg.toolCalls ?? []) {
         const subResult = childResults.get(subCall.id)
@@ -449,16 +633,25 @@ export class TuiRenderer {
         pushNested(header, this.theme.tool)
 
         if (subResult) {
+          const isDiff = !subResult.isError && isUnifiedDiffResult(subResult.text)
           const maxLines = subResult.isError
             ? SUBAGENT_ERROR_PREVIEW_LINES
-            : SUBAGENT_RESULT_PREVIEW_LINES
+            : isDiff
+              ? SUBAGENT_DIFF_PREVIEW_LINES
+              : SUBAGENT_RESULT_PREVIEW_LINES
           const { text: preview, omittedLines } = truncatePreviewLines(subResult.text, maxLines)
           if (preview) {
-            pushNested(
-              preview,
-              subResult.isError ? this.theme.error : this.theme.result,
-              "  ",
-            )
+            if (isDiff) {
+              for (const diffLine of preview.split(/\r?\n/)) {
+                pushNested(diffLine, this.diffLinePainter(diffLine), "  ")
+              }
+            } else {
+              pushNested(
+                preview,
+                subResult.isError ? this.theme.error : undefined,
+                "  ",
+              )
+            }
           }
           if (omittedLines > 0) {
             pushNested(`… (+${omittedLines} more lines)`, this.theme.muted, "  ")
@@ -468,8 +661,12 @@ export class TuiRenderer {
     }
 
     if (trace.pendingText.trim()) {
-      pushNested("assistant:", this.theme.assistant)
-      pushNested(trace.pendingText, undefined, "  ")
+      const subIndent = "  "
+      const subWidth = Math.max(8, this.columns() - displayWidth("  │ " + subIndent))
+      const subPrefix = this.theme.muted("  │ ") + subIndent
+      for (const mdLine of renderMarkdownLines(trace.pendingText, subWidth, this.theme)) {
+        target.push(subPrefix + mdLine)
+      }
     }
     if (trace.error) {
       pushNested("error: " + trace.error, this.theme.error)
@@ -503,6 +700,186 @@ export class TuiRenderer {
     const width = Math.max(1, this.columns())
     return text.split(/\r?\n/).flatMap((line) => wrapLine(line, width))
   }
+
+  private paintStatusDot(status: string): string {
+    if (status === "done" || status === "completed") {
+      return this.theme.dotSuccess("●")
+    }
+    if (status === "running" || status === "pending") {
+      return this.theme.dotRunning("●")
+    }
+    return this.theme.dotError("●")
+  }
+
+  private renderCompactionBlock(
+    toggleId: string,
+    summary: string,
+    state: TuiState,
+  ): string[] {
+    const width = Math.max(1, this.columns())
+    const expanded = state.expandedTools.has(toggleId)
+    const focused = state.focusedToolId === toggleId
+    const chevron = expanded ? "v" : ">"
+    const hint = expanded ? " (Ctrl+E to collapse)" : " (Ctrl+E to expand)"
+    const title = `● ${chevron} Context compacted`
+
+    let headerLine: string
+    const fullPlain = `── ${title}${hint} `
+    const shortPlain = `── ${title} `
+    if (displayWidth(fullPlain) + 2 <= width) {
+      const rightRule = "─".repeat(Math.max(0, width - displayWidth(fullPlain)))
+      headerLine =
+        this.theme.border("── ")
+        + this.theme.borderAccent(title)
+        + this.theme.subtle(hint)
+        + " "
+        + this.theme.border(rightRule)
+    } else if (displayWidth(shortPlain) <= width) {
+      const rightRule = "─".repeat(Math.max(0, width - displayWidth(shortPlain)))
+      headerLine =
+        this.theme.border("── ")
+        + this.theme.borderAccent(title)
+        + " "
+        + this.theme.border(rightRule)
+    } else {
+      const fitted = fitDisplayWidth(title, width).trimEnd()
+      const pad = " ".repeat(Math.max(0, width - displayWidth(fitted)))
+      headerLine = this.theme.borderAccent(fitted) + pad
+    }
+
+    const lines = [focused ? this.theme.selected(headerLine) : headerLine]
+    if (!expanded) return lines
+
+    const bodyWidth = Math.max(1, width - 2)
+    const bodyLines = summary.length > 0
+      ? renderMarkdownLines(summary, bodyWidth, this.theme)
+      : [this.theme.muted("(empty summary)")]
+    for (const line of bodyLines) {
+      lines.push(this.theme.border("│ ") + line)
+    }
+    lines.push(this.theme.border("─".repeat(width)))
+    return lines
+  }
+
+  private renderUserBlock(text: string): string[] {
+    const columns = Math.max(4, this.columns())
+    const prefixFirst = "> "
+    const prefixCont = "  "
+    const contentWidth = Math.max(1, columns - displayWidth(prefixFirst))
+    const wrapped = text.split(/\r?\n/).flatMap((line) => wrapLine(line, contentWidth))
+    const lines = wrapped.length > 0 ? wrapped : [""]
+    return lines.map((line, index) =>
+      this.theme.userLine(index === 0 ? prefixFirst : prefixCont, line),
+    )
+  }
+
+  private renderBoxedInputRows(
+    rawInputLines: readonly string[],
+    state: TuiState,
+    columns: number,
+  ): string[] {
+    const innerWidth = Math.max(0, columns - 4)
+    const leftEdge = this.theme.border("│ ")
+    const rightEdge = this.theme.border(" │")
+
+    if (!state.input && rawInputLines.length === 1) {
+      const promptStr = "❯ "
+      const hintText = state.running
+        ? ""
+        : fitDisplayWidth(
+            "Ask anything, or type / for commands",
+            Math.max(0, innerWidth - displayWidth(promptStr)),
+          ).trimEnd()
+      const used = displayWidth(promptStr) + displayWidth(hintText)
+      const pad = " ".repeat(Math.max(0, innerWidth - used))
+      const glyph = state.running
+        ? this.theme.subtle(promptStr)
+        : this.theme.promptGlyph(promptStr)
+      return [
+        leftEdge + glyph + (hintText ? this.theme.placeholder(hintText) : "") + pad + rightEdge,
+      ]
+    }
+
+    return rawInputLines.map((line) => {
+      const hasPrompt = line.startsWith("❯ ")
+      const prefix = line.slice(0, 2)
+      const body = line.slice(2)
+      const used = displayWidth(line)
+      const pad = " ".repeat(Math.max(0, innerWidth - used))
+      const styledPrefix = hasPrompt
+        ? (state.running ? this.theme.subtle(prefix) : this.theme.promptGlyph(prefix))
+        : prefix
+      return leftEdge + styledPrefix + this.theme.inputText(body) + pad + rightEdge
+    })
+  }
+
+  private paintToolHeaderDetail(detail: ToolHeaderDetail): string {
+    if (!detail.stats) {
+      return this.theme.muted(detail.plain)
+    }
+    const pathPart = detail.path ? this.theme.muted(detail.path) + " " : ""
+    const statsPart = this.theme.muted("(")
+      + this.theme.dotSuccess(`+${detail.stats.added}`)
+      + " "
+      + this.theme.dotError(`-${detail.stats.removed}`)
+      + this.theme.muted(")")
+    return pathPart + statsPart
+  }
+
+  private diffLinePainter(rawLine: string): (text: string) => string {
+    if (rawLine.startsWith("@@")) return this.theme.assistant
+    if (rawLine.startsWith("---") || rawLine.startsWith("+++")) return this.theme.muted
+    if (rawLine.startsWith("+")) return this.theme.diffAdd
+    if (rawLine.startsWith("-")) return this.theme.diffRemove
+    if (/^(Created|Updated|Edited) .+ \(\+\d+ -\d+\)$/.test(rawLine)) {
+      return this.theme.muted
+    }
+    return this.theme.result
+  }
+}
+
+type ToolHeaderDetail = {
+  plain: string
+  path?: string
+  stats?: { added: number; removed: number }
+}
+
+function buildToolHeaderDetail(
+  call: ToolCall,
+  result: ToolResult | undefined,
+  maxWidth: number,
+): ToolHeaderDetail {
+  if (maxWidth < 6) return { plain: "" }
+  const hint = summarizeToolArgs(call.name, call.arguments)
+  const stats = (call.name === "edit" || call.name === "write") && result && !result.isError
+    ? parseDiffStatsFromResult(result.text)
+    : undefined
+
+  if (stats) {
+    const statsRaw = `(+${stats.added} -${stats.removed})`
+    if (displayWidth(statsRaw) > maxWidth) return { plain: "" }
+    if (!hint) {
+      return { plain: statsRaw, stats }
+    }
+    const availForPath = maxWidth - displayWidth(statsRaw) - 1
+    if (availForPath < 4) {
+      return { plain: statsRaw, stats }
+    }
+    const trimmedPath = displayWidth(hint) > availForPath
+      ? fitDisplayWidth(hint, Math.max(1, availForPath - 1)).trimEnd() + "…"
+      : hint
+    return {
+      plain: `${trimmedPath} ${statsRaw}`,
+      path: trimmedPath,
+      stats,
+    }
+  }
+
+  if (!hint) return { plain: "" }
+  const trimmed = displayWidth(hint) > maxWidth
+    ? fitDisplayWidth(hint, Math.max(1, maxWidth - 1)).trimEnd() + "…"
+    : hint
+  return { plain: trimmed }
 }
 
 function parseDelegateArgs(raw: string): { name?: string; prompt?: string } {
@@ -602,7 +979,58 @@ export function formatTokenCount(tokens: number): string {
   return `${Math.round(safe / 1000)}k`
 }
 
-/** 渲染底部单行上下文进度条：模型 · 思考强度   [████░░░░░░] 38% (24.8k/65.5k · cache 82%) */
+function buildComposerTopBorder(
+  columns: number,
+  theme: TuiTheme,
+  leftBadge: { text: string; paint: (s: string) => string } | undefined,
+  hints: ReadonlyArray<[string, string]>,
+  paintBorder: (s: string) => string,
+): string {
+  const innerTarget = Math.max(0, columns - 2)
+  if (innerTarget === 0) return paintBorder("╭╮")
+
+  const leftPlain = leftBadge ? `─ ${leftBadge.text} ` : ""
+  if (displayWidth(leftPlain) >= innerTarget) {
+    return paintBorder("╭" + "─".repeat(innerTarget) + "╮")
+  }
+
+  let chosenHints: ReadonlyArray<[string, string]> = []
+  for (let count = hints.length; count >= 1; count -= 1) {
+    const candidate = hints.slice(0, count)
+    const plainCandidate =
+      " " + candidate.map(([k, desc]) => `${k} ${desc}`).join(" · ") + " ─"
+    if (displayWidth(leftPlain) + displayWidth(plainCandidate) + 2 <= innerTarget) {
+      chosenHints = candidate
+      break
+    }
+  }
+
+  const rightPlain = chosenHints.length > 0
+    ? " " + chosenHints.map(([k, desc]) => `${k} ${desc}`).join(" · ") + " ─"
+    : ""
+  const fillCount = Math.max(
+    0,
+    innerTarget - displayWidth(leftPlain) - displayWidth(rightPlain),
+  )
+
+  let out = paintBorder("╭")
+  if (leftBadge) {
+    out += paintBorder("─ ") + leftBadge.paint(leftBadge.text) + " "
+  }
+  out += paintBorder("─".repeat(fillCount))
+  if (chosenHints.length > 0) {
+    out += " "
+    chosenHints.forEach(([k, desc], idx) => {
+      if (idx > 0) out += paintBorder(" · ")
+      out += theme.keycap(k) + " " + theme.subtle(desc)
+    })
+    out += paintBorder(" ─")
+  }
+  out += paintBorder("╮")
+  return out
+}
+
+/** 渲染底部单行上下文进度条：模型 · 思考强度   ━━━━────── 38% (24.8k/65.5k · cache 82%) */
 export function formatContextStatusBar(
   usage: ContextUsageSnapshot,
   columns: number,
@@ -611,7 +1039,8 @@ export function formatContextStatusBar(
   const barWidth = 10
   const clampedRatio = Math.max(0, Math.min(1, usage.ratio))
   const filled = Math.round(clampedRatio * barWidth)
-  const bar = `[${"█".repeat(filled)}${"░".repeat(barWidth - filled)}]`
+  const filledPart = "━".repeat(filled)
+  const emptyPart = "─".repeat(barWidth - filled)
   const pct = `${Math.min(999, Math.round(usage.ratio * 100))}%`
   const usedPrefix = usage.baselineKind === "estimated" ? "~" : ""
   const counts = `${usedPrefix}${formatTokenCount(usage.usedTokens)}/${formatTokenCount(usage.contextWindow)}`
@@ -619,33 +1048,48 @@ export function formatContextStatusBar(
     ? ` · cache ${Math.round(usage.cacheHitRatio * 100)}%`
     : ""
   const detailText = `(${counts}${cachePart})`
-  const barText = `${bar} ${pct}`
+  const barPlain = `${filledPart}${emptyPart} ${pct}`
 
   const paintPressure = usage.ratio >= 0.8
-    ? theme.error
+    ? theme.pressureHigh
     : usage.ratio >= 0.6
-      ? theme.warning
-      : theme.success
+      ? theme.pressureWarn
+      : theme.pressureLow
+  const barPainted = `${paintPressure(filledPart)}${theme.trackEmpty(emptyPart)} ${paintPressure(pct)}`
 
   const modelLabel = usage.model && usage.model !== "(not selected)"
     ? usage.model
     : usage.provider
-  const leftRaw = [modelLabel, usage.effort, usage.approvalMode, usage.sandboxLabel]
+  const metaParts = [modelLabel, usage.effort, usage.approvalMode, usage.sandboxLabel]
     .filter((part): part is string => Boolean(part))
-    .join(" · ")
-  const rightRaw = `${barText} ${detailText}`
+  const leftRaw = " " + metaParts.join(" · ")
+  const rightRaw = `${barPlain} ${detailText} `
 
   const rightWidth = displayWidth(rightRaw)
   if (columns <= rightWidth) {
-    return paintPressure(fitDisplayWidth(barText, columns).trimEnd())
+    return paintPressure(fitDisplayWidth(barPlain, columns).trimEnd())
   }
 
-  const maxLeftWidth = columns - rightWidth - 3
+  const maxLeftWidth = columns - rightWidth - 2
   if (maxLeftWidth <= 0) {
-    return `${paintPressure(barText)} ${theme.muted(detailText)}`
+    return `${barPainted} ${theme.subtle(detailText)}`
   }
-  const leftTrimmed = displayWidth(leftRaw) > maxLeftWidth
-    ? fitDisplayWidth(leftRaw, maxLeftWidth).trimEnd()
-    : leftRaw
-  return `${theme.muted(leftTrimmed)}   ${paintPressure(barText)} ${theme.muted(detailText)}`
+
+  if (displayWidth(leftRaw) > maxLeftWidth) {
+    const trimmed = fitDisplayWidth(leftRaw, maxLeftWidth).trimEnd()
+    const pad = " ".repeat(Math.max(1, columns - displayWidth(trimmed) - rightWidth))
+    return `${theme.subtle(trimmed)}${pad}${barPainted} ${theme.subtle(detailText)} `
+  }
+
+  const pad = " ".repeat(Math.max(1, columns - displayWidth(leftRaw) - rightWidth))
+  const styledLeft =
+    " "
+    + metaParts
+      .map((part, idx) => {
+        if (idx === 0) return theme.keycap(part)
+        if (part === "auto") return theme.tool(part)
+        return theme.subtle(part)
+      })
+      .join(theme.border(" · "))
+  return `${styledLeft}${pad}${barPainted} ${theme.subtle(detailText)} `
 }

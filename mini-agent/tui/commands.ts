@@ -22,6 +22,21 @@ export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
     description: "Inspect the live assembled system prompt and active tools",
   },
   {
+    name: "/clear",
+    usage: "/clear",
+    description: "Start a fresh blank session in the current workspace",
+  },
+  {
+    name: "/compact",
+    usage: "/compact [focus instructions]",
+    description: "Manually compact conversation context with optional focus instructions",
+  },
+  {
+    name: "/undo",
+    usage: "/undo",
+    description: "Undo the last turn and revert files modified by write/edit",
+  },
+  {
     name: "/resume",
     usage: "/resume",
     description: "Manage and switch workspaces & sessions (resume, rename, archive, delete)",

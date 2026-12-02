@@ -8,7 +8,7 @@ import {
 import type { LogEntry } from "./session.js"
 import type { RequestEnvelope, TokenMeter } from "./token-meter.js"
 
-export type CompactionTrigger = "pressure" | "context-overflow"
+export type CompactionTrigger = "pressure" | "context-overflow" | "manual"
 
 export type CompactionPolicy = Readonly<{
   contextWindow: number
@@ -45,26 +45,47 @@ export function planCompaction(
   const messages = surface.map((entry) => entry.data)
   const pressure = meter.measure(messages, envelope)
   const threshold = Math.floor(policy.contextWindow * policy.thresholdRatio)
+
+  if (trigger === "manual") {
+    // 若当前整个可见历史已经是单条压缩摘要且无新对话，无需重复压缩。
+    if (surface.length === 1 && isCompactedSummaryMessage(surface[0]?.data)) {
+      return null
+    }
+    return buildFullSurfacePlan(surface, trigger, pressure, threshold)
+  }
+
   if (trigger === "pressure" && pressure < threshold) return null
+
+  const includeActiveReasoning = messages.at(-1)?.role === "tool"
+  let lastUserIndex = -1
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === "user") {
+      lastUserIndex = i
+      break
+    }
+  }
 
   const retainTokens = Math.floor(policy.contextWindow * policy.retainRatio)
   let retainedTokens = 0
   let cut = surface.length
 
   while (cut > 0) {
-    const message = surface[cut - 1]?.data
+    const index = cut - 1
+    const message = surface[index]?.data
     if (!message) break
 
-    const cost = meter.estimate(message)
+    const cost = meter.estimate(message, {
+      includeReasoning: includeActiveReasoning && index > lastUserIndex,
+    })
     if (retainedTokens + cost > retainTokens) break
 
     retainedTokens += cost
     cut -= 1
   }
 
-  // Provider 已确认溢出时，至少尝试隐藏一个最旧的完整单元；
-  // 这条路径不能因为最近一条消息超过 retain 预算就直接放弃。
-  if (trigger === "context-overflow" && cut === surface.length && surface.length > 1) {
+  // 如果最后一条消息（或其附带的本轮活跃思考）单条就超过 retain 预算，
+  // 仍先保留末尾这一个单元，尝试把它之前的旧历史压掉。
+  if (cut === surface.length && surface.length > 1) {
     cut = surface.length - 1
   }
 
@@ -89,9 +110,10 @@ export function planCompaction(
     }
   }
 
-  // 如果保留的最后一个单元是工具结果，调用和结果必须一起保留。
-  // 因此把切点退到调用之前，而不是拆开这对消息。
-  if (trigger === "context-overflow" && cut >= surface.length) {
+  // 如果保留的最后一个单元是工具结果（例如最后一步含巨型思考超出 retain 预算，
+  // 导致上面的不动点把 cut 推到了末尾），把切点退到该调用之前，
+  // 既不拆开最后一对工具调用，又能把其前面所有旧历史压掉。
+  if (cut >= surface.length) {
     const last = surface.at(-1)
     const pair = last === undefined
       ? undefined
@@ -102,7 +124,25 @@ export function planCompaction(
     }
   }
 
-  if (cut === 0 || cut >= surface.length) return null
+  const prefixAlreadySoleSummary =
+    cut === 1 && isCompactedSummaryMessage(surface[0]?.data)
+  const partialUnavailable =
+    cut === 0 || cut >= surface.length || prefixAlreadySoleSummary
+
+  if (trigger === "context-overflow") {
+    // 若仅剩单条已压缩摘要，无内容可继续卸载，防止无限重压死循环。
+    if (surface.length === 1 && isCompactedSummaryMessage(surface[0]?.data)) {
+      return null
+    }
+    const retainedStillOverflows =
+      !partialUnavailable &&
+      meter.measure(messages.slice(cut), envelope) >= policy.contextWindow
+    if (partialUnavailable || retainedStillOverflows) {
+      return buildFullSurfacePlan(surface, trigger, pressure, threshold)
+    }
+  } else if (partialUnavailable) {
+    return null
+  }
 
   const shadowedSeqs = surface.slice(0, cut).map((entry) => entry.seq)
   const first = shadowedSeqs[0]
@@ -136,6 +176,34 @@ function ensurePairingIsSafe(pairing: ToolPairValidation): void {
     throw new Error(
       `Unpaired tool result seqs: ${pairing.unpairedResultSeqs.join(", ")}`,
     )
+  }
+}
+
+function isCompactedSummaryMessage(message: Message | undefined): boolean {
+  return Boolean(
+    message?.role === "user" &&
+    message.text.startsWith("<compacted-summary>\n") &&
+    message.text.endsWith("\n</compacted-summary>"),
+  )
+}
+
+function buildFullSurfacePlan(
+  surface: readonly { seq: number }[],
+  trigger: CompactionTrigger,
+  pressure: number,
+  threshold: number,
+): CompactionPlan | null {
+  const shadowedSeqs = surface.map((entry) => entry.seq)
+  const first = shadowedSeqs[0]
+  const last = shadowedSeqs.at(-1)
+  if (first === undefined || last === undefined) return null
+  return {
+    trigger,
+    pressure,
+    threshold,
+    shadowedRange: { start: first, end: last },
+    shadowedSeqs,
+    retainedSeqs: [],
   }
 }
 

@@ -83,9 +83,10 @@ export class SubagentService extends Service {
     const parentSession = parent.agent.session
     const cwd = parentSession.cwd
     if (!cwd) throw new Error("parent Session has no workspace")
-    // 在进入子作用域前捕获父级具体的 ApprovalService，避免 Cordis 重绑定到子服务。
+    // 在进入子作用域前捕获父级具体的 ApprovalService 与父 Agent，避免 Cordis 重绑定到子服务。
     const parentApproval = parent.get("approval") as ApprovalService | undefined
     if (!parentApproval) throw new Error("parent approval service is unavailable")
+    const parentAgent = parent.agent
 
     const lineage: SessionLineage = {
       parentSession: parentSession.sessionId,
@@ -125,6 +126,7 @@ export class SubagentService extends Service {
         enableDelegation: lineage.delegationDepth < this.maxDepth,
       })
       const child = runtime.context
+      child.agent.forwardUndoTo(parentAgent)
 
       // 子 Agent 通过 parentApproval.ask 转发审批到父级 UI，
       // 既支持并发请求、不会重入，也不会在父会话重复写入 approval/decided。

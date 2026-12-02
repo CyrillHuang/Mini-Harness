@@ -9,7 +9,7 @@ import { createTokenMeter } from "./session/token-meter.js"
 import { SLASH_COMMANDS, findSlashCommand, parseSlashCommand } from "./tui/commands.js"
 import { ProviderPicker } from "./tui/provider-picker.js"
 import { ResumePicker } from "./tui/resume-picker.js"
-import { TuiRenderer } from "./tui/renderer.js"
+import { formatTokenCount, TuiRenderer } from "./tui/renderer.js"
 import { TuiState } from "./tui/state.js"
 import {
   CsiReassembler,
@@ -37,7 +37,7 @@ import {
   suggestAllowRule,
 } from "./tools/permission-rules.js"
 import { isSandboxMode, probeSandbox } from "./tools/sandbox.js"
-import type { ToolCall } from "./types.js"
+import type { ToolCall, ToolResult } from "./types.js"
 
 declare module "@deepseek-ai/cordis" {
   interface Context {
@@ -56,6 +56,7 @@ export class TuiPlugin extends Service {
 
   private running?: Promise<void>
   private interactive = false
+  private compactAbort?: AbortController
   private runOverlay?: <T>(fn: (signal: AbortSignal) => Promise<T>) => Promise<T>
   private readonly approvalQueue: PendingApprovalItem[] = []
   private readonly state = new TuiState()
@@ -103,8 +104,30 @@ export class TuiPlugin extends Service {
         }),
         ctx.on("agent/turn-end", ({ reason }) => {
           if (!this.interactive) return
+          this.state.setCompacting(undefined)
           this.syncState()
           this.state.finish(reason)
+          this.renderer.render(this.state)
+        }),
+        ctx.on("agent/compaction-start", ({ trigger }) => {
+          if (!this.interactive) return
+          const label = trigger === "manual"
+            ? "Compacting context..."
+            : trigger === "context-overflow"
+              ? "Context overflow — auto-compacting..."
+              : "Auto-compacting context..."
+          this.state.setCompacting(label)
+          this.renderer.render(this.state)
+        }),
+        ctx.on("agent/compaction-end", ({ trigger, beforeTokens, afterTokens, error }) => {
+          if (!this.interactive) return
+          this.state.setCompacting(undefined)
+          this.syncState()
+          if (trigger !== "manual" && !error && afterTokens !== undefined) {
+            this.state.setNotice(
+              `Auto-compacted context (${formatTokenCount(beforeTokens)} -> ~${formatTokenCount(afterTokens)} tokens).`,
+            )
+          }
           this.renderer.render(this.state)
         }),
         ctx.on("agent/assistant-delta", (delta) => {
@@ -133,12 +156,12 @@ export class TuiPlugin extends Service {
           if (!messages.some((message) => message.role === "assistant"
             && message.toolCalls?.some((tool) => tool.id === call.id))) return
           // 此事件早于 tool/result 入账，先展示已返回的工具结果。
-          this.syncState([...messages, {
+          this.syncState({
             role: "tool",
             toolCallId: call.id,
             text: result.text,
             isError: result.isError,
-          }])
+          })
           this.renderer.render(this.state)
         }),
         ctx.on("approval/request", (request, next) =>
@@ -324,6 +347,10 @@ export class TuiPlugin extends Service {
         if (this.approvalQueue.length > 0) {
           this.resolveCurrentApproval("cancelled")
           if (this.state.running) this.ctx.agent.cancel("approval cancelled")
+          return
+        }
+        if (this.compactAbort) {
+          this.compactAbort.abort("user stopped")
           return
         }
         if (this.state.running) {
@@ -558,9 +585,20 @@ export class TuiPlugin extends Service {
     return this.ctx.agent.session.messages()
   }
 
-  private syncState(messages = this.currentMessages()): void {
-    this.state.sync(messages, this.ctx.agent.session.entries())
-    this.refreshContextUsage(messages)
+  private syncState(pendingToolResult?: ToolResult): void {
+    const session = this.ctx.agent.session
+    const entries = session.activeEntries()
+    // Layer 3：会话区展示使用独立的 SessionHistory（保留被压缩的旧历史）。
+    const history = pendingToolResult
+      ? [...session.history(), { kind: "message" as const, message: pendingToolResult }]
+      : session.history()
+    this.state.syncHistory(history, entries)
+
+    // Layer 2：上下文进度条严格对齐模型实际可见的 Session.messages()。
+    const modelMessages = pendingToolResult
+      ? [...session.messages(), pendingToolResult]
+      : session.messages()
+    this.refreshContextUsage(modelMessages)
   }
 
   private refreshContextUsage(messages?: ReturnType<TuiPlugin["currentMessages"]>): void {
@@ -671,9 +709,12 @@ export class TuiPlugin extends Service {
         return entry.data.childSessionId
       }
     }
-    const resultMsg = this.currentMessages().find(
-      (msg) => msg.role === "tool" && msg.toolCallId === toolCallId,
+    const resultItem = this.state.history.find(
+      (item) => item.kind === "message"
+        && item.message.role === "tool"
+        && item.message.toolCallId === toolCallId,
     )
+    const resultMsg = resultItem?.kind === "message" ? resultItem.message : undefined
     if (resultMsg?.role === "tool") {
       try {
         const parsed = JSON.parse(resultMsg.text) as Record<string, unknown>
@@ -688,8 +729,10 @@ export class TuiPlugin extends Service {
   }
 
   private toolCalls() {
-    return this.state.messages.flatMap((message) =>
-      message.role === "assistant" ? message.toolCalls ?? [] : [],
+    return this.state.history.flatMap((item) =>
+      item.kind === "message" && item.message.role === "assistant"
+        ? item.message.toolCalls ?? []
+        : [],
     )
   }
 
@@ -725,7 +768,7 @@ export class TuiPlugin extends Service {
       }
       const jobs = this.ctx.jobs.list(session.sessionId)
       const activeJobs = jobs.filter((j) => j.status === "running" || j.status === "stopping").length
-      const subagentCount = session.entries().filter((e) => e.type === "subagent/catalog").length
+      const subagentCount = session.activeEntries().filter((e) => e.type === "subagent/catalog").length
       const logPath = session.filePath ?? "(in-memory)"
       const ctxUsage = this.ctx.agent.contextUsage()
       const ctxPrefix = ctxUsage.baselineKind === "estimated" ? "~" : ""
@@ -746,7 +789,7 @@ export class TuiPlugin extends Service {
         `Approval:   ${loadApprovalMode()}`,
         `Sandbox:    ${sandboxSummary}`,
         `Context:    ${ctxPrefix}${ctxUsage.usedTokens} / ${ctxUsage.contextWindow} tokens (${ctxPct}%${cacheInfo})`,
-        `History:    ${session.messages().length} visible messages / ${session.entries().length} log entries`,
+        `History:    ${session.history().length} history items / ${session.messages().length} model messages / ${session.entries().length} log entries`,
         `Activity:   ${activeJobs} active job(s), ${subagentCount} subagent run(s)`,
       ].join("\n"))
       this.renderer.render(this.state)
@@ -779,6 +822,21 @@ export class TuiPlugin extends Service {
         system || "(empty)",
       ].join("\n"))
       this.renderer.render(this.state)
+      return
+    }
+
+    if (name === "/clear") {
+      await this.handleClearCommand()
+      return
+    }
+
+    if (name === "/compact") {
+      await this.handleCompactCommand(arg)
+      return
+    }
+
+    if (name === "/undo") {
+      await this.handleUndoCommand()
       return
     }
 
@@ -832,7 +890,7 @@ export class TuiPlugin extends Service {
     }
 
     if (name === "/subagents") {
-      const entries = this.ctx.agent.session.entries()
+      const entries = this.ctx.agent.session.activeEntries()
       const settled = new Map<string, string>()
       for (const entry of entries) {
         if (entry.type === "subagent/settled") {
@@ -1181,6 +1239,130 @@ export class TuiPlugin extends Service {
     const { rule: saved } = addPermissionRule(action as "allow" | "ask" | "deny", rule)
     this.state.setNotice(`Saved L0 ${action} rule: ${saved}`)
     this.renderer.render(this.state)
+  }
+
+  private async handleClearCommand(): Promise<void> {
+    if (this.hasActiveJobs()) {
+      this.state.setNotice("Cannot clear session while background jobs are running.")
+      this.renderer.render(this.state)
+      return
+    }
+    const cwd = this.ctx.agent.session.cwd ?? process.cwd()
+    const workspace = this.ctx.workspaceRegistry.create(cwd)
+    const session = this.ctx.sessions.create({ cwd: workspace.path })
+    this.ctx.sessions.select(session.sessionId)
+    this.syncSessionModel(false)
+    await syncSystemPromptSections(this.ctx)
+    this.state.resetSession()
+    this.syncState()
+    this.state.setNotice(`Started a fresh session in ${workspace.path}`)
+    this.renderer.render(this.state)
+  }
+
+  private async handleCompactCommand(arg: string): Promise<void> {
+    const active = this.ctx.providers.getProvider(this.ctx.providers.activeProvider)
+    if (!active.hasApiKey) {
+      this.state.setNotice(
+        `Provider "${active.id}" has no API key configured.\nRun /provider first to select a provider and enter your API key.`,
+      )
+      this.renderer.render(this.state)
+      return
+    }
+
+    const abort = new AbortController()
+    this.compactAbort = abort
+    this.state.running = true
+    this.state.setNotice(undefined)
+    this.renderer.render(this.state)
+
+    try {
+      const outcome = await this.ctx.agent.compactNow({
+        ...(arg ? { focus: arg } : {}),
+        signal: abort.signal,
+      })
+      this.state.running = false
+      this.syncState()
+      if (!outcome.compacted) {
+        if (outcome.reason === "empty") {
+          this.state.setNotice("Nothing to compact: session has no messages yet.")
+        } else if (outcome.reason === "already-compacted") {
+          this.state.setNotice("Context is already compacted with no new messages.")
+        } else {
+          this.state.setNotice("Cannot compact while tool calls are still pending.")
+        }
+      } else {
+        this.state.setNotice(
+          `Compacted ${outcome.beforeMessages} message(s) into summary (~${outcome.beforeTokens} -> ~${outcome.afterTokens} tokens).`,
+        )
+      }
+    } catch (error) {
+      this.state.running = false
+      this.syncState()
+      this.state.setNotice(
+        abort.signal.aborted
+          ? "Compaction cancelled."
+          : `Compaction failed: ${String(error)}`,
+      )
+    } finally {
+      if (this.compactAbort === abort) {
+        this.compactAbort = undefined
+      }
+      this.renderer.render(this.state)
+    }
+  }
+
+  private async handleUndoCommand(): Promise<void> {
+    try {
+      const outcome = await this.ctx.agent.undoLastTurn()
+      if (!outcome.undone) {
+        if (outcome.reason === "empty") {
+          this.state.setNotice("Nothing to undo in this session.")
+        } else if (outcome.reason === "running") {
+          this.state.setNotice("Cannot undo while a turn or compaction is running.")
+        } else if (outcome.reason === "compacted") {
+          this.state.setNotice("Cannot undo past a compacted summary.")
+        } else {
+          this.state.setNotice(
+            `Cannot undo turn #${outcome.turn ?? "?"}: file snapshots from an earlier process run are unavailable.`,
+          )
+        }
+        this.renderer.render(this.state)
+        return
+      }
+
+      this.state.applyUndo(this.ctx.agent.session.lastTurnEndReason())
+      this.syncState()
+      const validCallIds = new Set(this.toolCalls().map((call) => call.id))
+      for (const id of [...this.state.expandedTools]) {
+        if (!id.startsWith("thinking:") && !validCallIds.has(id)) {
+          this.state.expandedTools.delete(id)
+        }
+      }
+      for (const id of [...this.state.subagentTraces.keys()]) {
+        if (!validCallIds.has(id)) this.state.subagentTraces.delete(id)
+      }
+
+      const rawPrompt = outcome.userPrompt?.replace(/\s+/g, " ").trim() ?? ""
+      const preview = rawPrompt
+        ? ` ("${rawPrompt.length > 48 ? `${rawPrompt.slice(0, 48)}...` : rawPrompt}")`
+        : ""
+      const lines = [`Undid turn #${outcome.turn}${preview}`]
+      if (outcome.restoredFiles.length > 0) {
+        lines.push(`Reverted ${outcome.restoredFiles.length} file(s): ${outcome.restoredFiles.join(", ")}`)
+      } else {
+        lines.push("No workspace files were modified in that turn.")
+      }
+      if (outcome.untrackedBashCount > 0) {
+        lines.push(
+          `Note: ${outcome.untrackedBashCount} bash/job command(s) ran in that turn; shell side effects are not reverted.`,
+        )
+      }
+      this.state.setNotice(lines.join("\n"))
+      this.renderer.render(this.state)
+    } catch (error) {
+      this.state.setNotice(`Undo failed: ${String(error)}`)
+      this.renderer.render(this.state)
+    }
   }
 
   private async handleResumeCommand(): Promise<void> {

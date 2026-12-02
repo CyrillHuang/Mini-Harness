@@ -14,6 +14,8 @@ export type ApprovalRequest = {
   reason: string
   /** 若由子 Agent 发起审批，标注来源子 Agent 名称。 */
   subagentName?: string
+  /** 对 write / edit 工具预先生成的 Unified Diff 预览，供人工审查。 */
+  previewDiff?: string
 }
 
 /** 审批流程的结果，执行层会据此决定是否放行。 */

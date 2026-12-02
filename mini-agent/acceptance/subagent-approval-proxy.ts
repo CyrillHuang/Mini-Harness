@@ -83,6 +83,7 @@ try {
     throw new Error(`unexpected delegated result payload: ${result.text}`)
   }
 
+  await rm(join(workspaceDir, "approval-proxy-output.txt"), { force: true })
   requestIndex = 0
   const removeReject = context.on("approval/request", async () => "rejected")
   const rejected = await child.toolRegistry.execute({

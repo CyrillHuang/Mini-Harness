@@ -23,6 +23,43 @@ export type ToolPairValidation = Readonly<{
 
 export type SurfaceEntry = LogEntry & { data: Message }
 
+/** 返回被 turn/undo 撤销的所有 turn 编号集合。 */
+export function undoneTurnNumbers(entries: readonly LogEntry[]): ReadonlySet<number> {
+  const undone = new Set<number>()
+  for (const entry of entries) {
+    if (entry.type === "turn/undo") undone.add(entry.data.turn)
+  }
+  return undone
+}
+
+/** 过滤掉已被 turn/undo 撤销的 turn 区间事件，保留当前生效的日志视图。 */
+export function activeLogEntries(entries: readonly LogEntry[]): LogEntry[] {
+  const undone = undoneTurnNumbers(entries)
+  if (undone.size === 0) return entries as LogEntry[]
+
+  const active: LogEntry[] = []
+  let currentTurn: number | undefined
+  for (const entry of entries) {
+    if (entry.type === "turn/undo") continue
+    if (entry.type === "turn/start") {
+      currentTurn = entry.data.turn
+      if (undone.has(currentTurn)) continue
+      active.push(entry)
+      continue
+    }
+    if (entry.type === "turn/end") {
+      const endingTurn = entry.data.turn
+      if (currentTurn === endingTurn) currentTurn = undefined
+      if (undone.has(endingTurn)) continue
+      active.push(entry)
+      continue
+    }
+    if (currentTurn !== undefined && undone.has(currentTurn)) continue
+    active.push(entry)
+  }
+  return active
+}
+
 export function deriveMessages(entries: readonly LogEntry[]): Message[] {
   return deriveSurfaceEntries(entries).map((entry) => entry.data)
 }
@@ -32,7 +69,7 @@ export function deriveSurfaceEntries(entries: readonly LogEntry[]): SurfaceEntry
   const visibleSeqs: number[] = []
   const entriesBySeq = new Map<number, LogEntry>()
 
-  for (const entry of entries) {
+  for (const entry of activeLogEntries(entries)) {
     entriesBySeq.set(entry.seq, entry)
     if (entry.surfaceOp === undefined) continue
 

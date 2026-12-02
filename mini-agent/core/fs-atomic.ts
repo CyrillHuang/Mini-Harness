@@ -7,7 +7,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs"
-import { mkdir, realpath, rename, unlink, writeFile } from "node:fs/promises"
+import { chmod, mkdir, realpath, rename, unlink, writeFile } from "node:fs/promises"
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path"
 
 function tempPathFor(filePath: string): string {
@@ -31,12 +31,23 @@ export function writeFileAtomicSync(filePath: string, content: string): void {
   }
 }
 
-/** 异步原子写入文本文件（同目录临时文件 + rename）。 */
-export async function writeFileAtomic(filePath: string, content: string): Promise<void> {
+/** 异步原子写入文件（支持 UTF-8 文本或原始字节 Buffer，同目录临时文件 + rename）。 */
+export async function writeFileAtomic(
+  filePath: string,
+  content: string | Uint8Array,
+  options?: { mode?: number },
+): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true })
   const temp = tempPathFor(filePath)
   try {
-    await writeFile(temp, content, "utf8")
+    if (typeof content === "string") {
+      await writeFile(temp, content, "utf8")
+    } else {
+      await writeFile(temp, content)
+    }
+    if (options?.mode !== undefined) {
+      await chmod(temp, options.mode & 0o7777).catch(() => undefined)
+    }
     await rename(temp, filePath)
   } catch (error) {
     await unlink(temp).catch(() => undefined)
