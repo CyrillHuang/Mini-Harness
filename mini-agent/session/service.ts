@@ -113,14 +113,24 @@ export class SessionPlugin extends Service {
     return session
   }
 
-  /** 选择当前 Agent 要使用的 Session。 */
+  /** 选择当前 Agent 要使用的 Session；若上一会话为空白未落盘草稿，自动丢弃释放。 */
   select(sessionId: string): Session {
     this.assertOpen()
 
     if (this.isArchived(sessionId)) throw new Error("Restore archived session before using it")
     const managed = this.records.get(sessionId)
     if (!managed) throw new Error(`Unknown session: ${sessionId}`)
+    const previous = this.currentSession
     this.currentSession = managed.session
+    if (
+      previous &&
+      previous.sessionId !== managed.session.sessionId &&
+      previous.entries().length === 0
+    ) {
+      const prevRecord = this.records.get(previous.sessionId)
+      this.records.delete(previous.sessionId)
+      if (prevRecord) void prevRecord.store.close().catch(() => undefined)
+    }
     return managed.session
   }
 
@@ -285,6 +295,8 @@ export class SessionPlugin extends Service {
 
     const refreshedDisk = await this.catalog.list(cwd)
     const memory = [...this.records.values()]
+      // 未写入任何事件的空白草稿会话不进入历史列表，避免启动后直接 /resume 残留空 Untitled。
+      .filter(({ session }) => session.entries().length > 0)
       .map(({ session, store, createdAt }) => ({
         id: session.sessionId,
         name: session.sessionName,

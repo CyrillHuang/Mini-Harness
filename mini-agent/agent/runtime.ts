@@ -6,7 +6,7 @@ import { systemPromptPlugin } from "../prompt/system-prompt.js"
 import { SessionPlugin } from "../session/service.js"
 import { approvalPlugin } from "../tools/approval.js"
 import { basicToolsPlugin } from "../tools/basic.js"
-import { toolPolicyPlugin } from "../tools/policy.js"
+import { toolPolicyPlugin, type ToolPolicyOptions } from "../tools/policy.js"
 import { toolRegistryPlugin } from "../tools/registry.js"
 import { workspaceGuardPlugin } from "../tools/workspace-guard.js"
 import { AgentPlugin, type AgentOptions } from "./service.js"
@@ -40,6 +40,8 @@ export function isolateAgentRuntime(
 export type InstallAgentRuntimeOptions = AgentOptions & {
   /** 是否注册 delegate 子 Agent 工具；达到嵌套深度上限时由 SubagentService 关闭。 */
   enableDelegation?: boolean
+  /** 可选工具权限策略覆盖（如 CLI --mode 临时覆盖，不覆写全局 settings.json）。 */
+  policy?: ToolPolicyOptions
 }
 
 /**
@@ -50,7 +52,7 @@ export async function installAgentRuntime(
   ctx: Context,
   options: InstallAgentRuntimeOptions,
 ): Promise<InstalledAgentRuntime> {
-  const { enableDelegation = true, ...agentOptions } = options
+  const { enableDelegation = true, policy, ...agentOptions } = options
   const fibers: Fiber[] = []
   const install = async (fiber: Fiber & PromiseLike<Fiber>): Promise<void> => {
     fibers.push(fiber)
@@ -62,7 +64,7 @@ export async function installAgentRuntime(
     await install(ctx.plugin(PromptService))
     await install(ctx.plugin(approvalPlugin))
     await install(ctx.plugin(toolRegistryPlugin))
-    await install(ctx.plugin(toolPolicyPlugin))
+    await install(ctx.plugin(toolPolicyPlugin, policy))
     await install(ctx.plugin(workspaceGuardPlugin))
     await install(ctx.plugin(JobService))
     await install(ctx.plugin(basicToolsPlugin))

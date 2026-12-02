@@ -117,6 +117,8 @@ declare module "@deepseek-ai/cordis" {
 export type ProviderConfigOptions = {
   /** CLI 显式传入的临时提供商覆盖（不覆写全局 settings.json）。 */
   initialProvider?: SupportedProviderId
+  /** CLI 显式传入的临时模型覆盖（不覆写全局 settings.json）。 */
+  initialModel?: string
   /** 仅用于解析 agentStateDir（如测试隔离 MINI_AGENT_HOME）。 */
   env?: NodeJS.ProcessEnv
 }
@@ -140,6 +142,7 @@ export class ProviderConfigService extends Service {
   private readonly legacyFile: string
   private readonly auth: Partial<Record<SupportedProviderId, { apiKey: string }>> = {}
   private cliOverrideProvider?: SupportedProviderId
+  private cliOverrideModel?: string
   private defaultProvider?: SupportedProviderId
   private defaultEffort: ReasoningEffort = DEFAULT_REASONING_EFFORT
   private _effort: ReasoningEffort = DEFAULT_REASONING_EFFORT
@@ -157,7 +160,11 @@ export class ProviderConfigService extends Service {
     this.loadAll()
 
     this.cliOverrideProvider = options.initialProvider
+    this.cliOverrideModel = options.initialModel?.trim() || undefined
     this._activeProvider = this.resolveDefaultProvider()
+    if (this.cliOverrideModel) {
+      this.runtimeModels[this._activeProvider] = this.cliOverrideModel
+    }
     this._effort = this.defaultEffort
 
     ctx.effect(() => {
@@ -240,6 +247,7 @@ export class ProviderConfigService extends Service {
     const persist = options.persist ?? true
     this.runtimeModels[id] = trimmed
     if (persist) {
+      this.cliOverrideModel = undefined
       this.defaultModels[id] = trimmed
       this.persistSettings()
     }
@@ -272,6 +280,9 @@ export class ProviderConfigService extends Service {
       this.syncAdapter(id)
     }
     this._activeProvider = this.resolveDefaultProvider()
+    if (this.cliOverrideModel) {
+      this.runtimeModels[this._activeProvider] = this.cliOverrideModel
+    }
     this.syncAdapter(this._activeProvider)
     return this.getProvider(this._activeProvider)
   }
