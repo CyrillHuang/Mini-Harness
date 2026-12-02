@@ -400,6 +400,7 @@ export class AgentPlugin extends Service {
     const envelope = this.requestEnvelope(assembly.system, assembly.tools, session?.sessionId)
     const policy = this.currentCompactionPolicy()
     const baseMessages = session ? session.messages() : []
+    this.ensureSessionUsageAnchor(session, baseMessages, envelope)
     const messages = overrideMessages ?? baseMessages
 
     const includeActiveReasoning =
@@ -592,6 +593,7 @@ export class AgentPlugin extends Service {
     if (!this.compactionEnabled) return this.session.messages()
 
     const envelope = this.requestEnvelope(system, tools)
+    this.ensureSessionUsageAnchor(this.session, this.session.messages(), envelope)
     const plan = this.session.planCompaction(
       "pressure",
       this.currentCompactionPolicy(),
@@ -616,6 +618,38 @@ export class AgentPlugin extends Service {
       model: modelInfo.model,
       systemPrompt: system,
       toolsSchema: JSON.stringify(tools),
+    }
+  }
+
+  /** 冷启动重开或 /resume 切回会话时，从持久化的最后一条 assistant.usage 重建内存校准锚点。 */
+  private ensureSessionUsageAnchor(
+    session: Session | undefined,
+    baseMessages: readonly Message[],
+    envelope: RequestEnvelope,
+  ): void {
+    if (!session || !this.usageMeter || this.usageMeter.hasAnchor(envelope)) return
+    const savedModel = session.modelConfig()
+    if (
+      savedModel &&
+      (savedModel.provider !== envelope.provider ||
+        (savedModel.model !== undefined && savedModel.model !== envelope.model))
+    ) {
+      return
+    }
+    for (let i = baseMessages.length - 1; i >= 0; i -= 1) {
+      const msg = baseMessages[i]
+      if (
+        msg?.role === "assistant" &&
+        msg.usage?.inputTokens !== undefined &&
+        msg.usage.inputTokens >= 0
+      ) {
+        this.usageMeter.recordUsage({
+          envelope,
+          messages: baseMessages.slice(0, i),
+          inputTokens: msg.usage.inputTokens,
+        })
+        break
+      }
     }
   }
 
@@ -859,7 +893,7 @@ export class AgentPlugin extends Service {
     let reason: TurnEndReason = { kind: "completed" }
     let target: InboxTarget = "next-turn"
     let finished = false
-    const maxSteps = this.options.maxSteps ?? 8
+    const maxSteps = this.options.maxSteps ?? 32
 
     await this.session.append({ type: "turn/start", data: { turn } })
     this.undoTracker.beginTurn(this.session.sessionId, turn)

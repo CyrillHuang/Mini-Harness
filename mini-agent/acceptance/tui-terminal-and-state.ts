@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { emitKeypressEvents } from "node:readline"
 import { PassThrough } from "node:stream"
 import { matchSlashCommands, parseSlashCommand } from "../tui/commands.js"
+import { renderMarkdownLines } from "../tui/markdown.js"
 import { formatContextStatusBar, TuiRenderer } from "../tui/renderer.js"
 import { buildResumeRows } from "../tui/resume-picker.js"
 import { thinkingToggleId, TuiState } from "../tui/state.js"
@@ -120,14 +121,15 @@ const midCursor = layoutInputLines("first line\nsecond", 10, 40)
 assert.equal(midCursor.cursorRow, 0)
 assert.equal(midCursor.cursorCol, 13)
 
-// Renderer places cursor on visual line 2 at exact column (not clamped to far right)
+// Renderer places cursor inside rounded composer box on wrapped line at exact column
 const longState = new TuiState()
 longState.setInput("中文测试内容超过第一行长度")
 let multiFrame = ""
 const narrowRenderer = new TuiRenderer((chunk) => { multiFrame = chunk }, theme, () => 12, () => 18)
 narrowRenderer.render(longState)
-// totalRows=12, footer=[hint, sep, line0, line1, sep] (5 rows) -> height=7, line1 is row 7+3+1=11, col=15
-assert.ok(multiFrame.includes("\x1b[11;15H"), `expected cursor at row 11 col 15, got: ${JSON.stringify(multiFrame.slice(-40))}`)
+assert.ok(multiFrame.includes("╭") && multiFrame.includes("╰"), "composer should render rounded border")
+// totalRows=12, innerColumns=14 (contentWidth=11 -> 5 CJK chars/row -> 3 visual rows), footer=5 rows -> height=7, row=7+2+2=11, col=2+9=11
+assert.ok(multiFrame.includes("\x1b[11;11H"), `expected cursor at row 11 col 11, got: ${JSON.stringify(multiFrame.slice(-40))}`)
 
 // 7. Kitty CSI-u (including NumLock/CapsLock 3-digit modifiers, subparams, modifyOtherKeys) & Bracketed Paste via real Node readline
 const shiftEnter = normalizeKeypress(undefined, { sequence: "\x1b[13;2u" })
@@ -259,7 +261,7 @@ const anchoredBar = formatContextStatusBar(
   80,
   theme,
 )
-assert.ok(anchoredBar.includes("\x1b[33m"), "60-79% usage should paint warning yellow")
+assert.ok(anchoredBar.includes("\x1b[38;2;229;181;103m"), "60-79% usage should paint TrueColor amber warning")
 assert.ok(anchoredBar.includes("(45.9k/65.5k · cache 82%)"))
 
 const highBar = formatContextStatusBar(
@@ -275,7 +277,7 @@ const highBar = formatContextStatusBar(
   80,
   theme,
 )
-assert.ok(highBar.includes("\x1b[31m"), ">= 80% usage should paint error red")
+assert.ok(highBar.includes("\x1b[38;2;206;114;126m"), ">= 80% usage should paint TrueColor coral error")
 
 thinkState.setContextUsage({
   provider: "deepseek",
@@ -292,6 +294,61 @@ thinkState.setContextUsage({
 const wideRenderer = new TuiRenderer((chunk) => { thinkFrame = chunk }, createTuiTheme(false), () => 24, () => 96)
 wideRenderer.render(thinkState)
 assert.ok(thinkFrame.includes("deepseek-chat · high · auto · sandbox:ws"))
-assert.ok(thinkFrame.includes("[████░░░░░░] 38% (24.8k/65.5k · cache 82%)"))
+assert.ok(thinkFrame.includes("━━━━────── 38% (24.8k/65.5k · cache 82%)"))
+
+// 10. Standard CommonMark + GFM AST Markdown renderer (marked.lexer + CJK terminal layout)
+const mdSample = [
+  "## 修复说明",
+  "",
+  "**原因**: `a < b && \"ok\"` 且包含 ~~旧方案~~ 与转义 \\*星号\\*。",
+  "",
+  "```js",
+  "// 关键：持续请求下一帧",
+  "requestAnimationFrame(frame);",
+  "```",
+  "",
+  "- [x] 已完成任务",
+  "  - 嵌套子条目",
+  "- [ ] 待办任务",
+  "",
+  "| 模块 | 说明 | 状态 |",
+  "| :--- | :--- | ---: |",
+  "| P0-1 | `/undo` 回滚 | 已完成 |",
+  "| P0-2 | 行号与 Diff | 已完成 |",
+].join("\n")
+
+const mdColorLines = renderMarkdownLines(mdSample, 80, theme).join("\n")
+const mdPlainLines = renderMarkdownLines(mdSample, 80, plainTheme).join("\n")
+assert.ok(!mdPlainLines.includes("**原因**"), "markdown renderer should strip raw ** bold markers")
+assert.ok(!mdPlainLines.includes("~~旧方案~~"), "GFM strikethrough markers should be parsed")
+assert.ok(mdPlainLines.includes("旧方案"), "strikethrough text should remain visible")
+assert.ok(mdColorLines.includes("\x1b[9m"), "GFM strikethrough should emit ANSI SGR 9")
+assert.ok(mdPlainLines.includes("a < b && \"ok\""), "HTML entities in codespan must be decoded for terminal display")
+assert.ok(mdPlainLines.includes("*星号*") && !mdPlainLines.includes("\\*"), "CommonMark escapes must unescape cleanly")
+assert.ok(!mdPlainLines.includes("```js"), "fenced code block should replace raw ```js fence with box border")
+assert.ok(mdPlainLines.includes("╭─ js"), "fenced code block should show language header")
+assert.ok(mdPlainLines.includes("│ requestAnimationFrame(frame);"), "fenced code body should render inside vertical guide")
+assert.ok(mdPlainLines.includes("☑ 已完成任务"), "GFM checked task item should render ☑")
+assert.ok(mdPlainLines.includes("☐ 待办任务"), "GFM unchecked task item should render ☐")
+assert.ok(mdPlainLines.includes("  • 嵌套子条目"), "nested list item should indent cleanly")
+assert.ok(mdPlainLines.includes("╭") && mdPlainLines.includes("┼") && mdPlainLines.includes("╯"), "GFM table should draw box borders")
+// Every rendered GFM table row must have identical CJK display width!
+const tableLines = mdPlainLines.split("\n").filter((line) => line.startsWith("╭") || line.startsWith("│") || line.startsWith("├") || line.startsWith("╰"))
+assert.ok(tableLines.length >= 6, `expected drawn GFM table rows, got: ${mdPlainLines}`)
+const tableWidth = displayWidth(tableLines[0]!)
+for (const row of tableLines) {
+  assert.equal(displayWidth(row), tableWidth, `CJK table row misaligned: "${row}"`)
+}
+assert.ok(mdColorLines.includes("\x1b[1m"), "bold/heading text should emit ANSI bold")
+assert.ok(
+  mdColorLines.includes("\x1b[48;2;40;46;56m\x1b[38;2;130;192;235ma < b && \"ok\"\x1b[0m"),
+  "inline code should render styled pill with decoded entities",
+)
+
+// Streaming unclosed fence & unclosed inline backtick must not crash or corrupt text
+const streamingPartial = renderMarkdownLines("正在输入 `half_code\n\n```ts\nconst x = 1", 80, plainTheme).join("\n")
+assert.ok(streamingPartial.includes("`half_code"))
+assert.ok(streamingPartial.includes("│ const x = 1"))
+assert.ok(!streamingPartial.includes("╰───"), "unclosed streaming code fence should omit bottom border until closed")
 
 console.log("tui terminal and state acceptance passed")

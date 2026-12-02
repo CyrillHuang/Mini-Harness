@@ -6,7 +6,7 @@ import { Context } from "@deepseek-ai/cordis"
 import { AgentPlugin } from "../agent/service.js"
 import { llmPlugin } from "../llm/service.js"
 import { PromptService } from "../prompt/service.js"
-import { systemPromptPlugin } from "../prompt/system-prompt.js"
+import { syncSystemPromptSections, systemPromptPlugin } from "../prompt/system-prompt.js"
 import { Session } from "../session/session.js"
 import { SessionPlugin } from "../session/service.js"
 import { SessionStore } from "../session/store.js"
@@ -177,12 +177,50 @@ try {
   }
   await ctx.agent.run({ userText: "second" })
 
+  // Switching back to s1 (even when TUI passes explicit messages array!) must re-hydrate s1's persisted API usage anchor!
+  ctx.sessions.select(s1.sessionId)
+  const s1Rehydrated = ctx.agent.contextUsage(s1.messages())
+  if (
+    s1Rehydrated.baselineKind !== "usage" ||
+    s1Rehydrated.usedTokens !== afterUsage.usedTokens
+  ) {
+    throw new Error(
+      `expected s1 usage anchor to re-hydrate identically (${afterUsage.usedTokens}), got ${JSON.stringify(s1Rehydrated)}`,
+    )
+  }
+
   if (seenSystems.length !== 2 || !seenSystems.every((s) => s.includes("concise bullet points"))) {
     throw new Error(`AGENTS.md was not delivered to both sessions via system prompt: ${JSON.stringify(seenSystems)}`)
   }
 
   await ctx.sessions.close()
   await ctx.fiber.dispose()
+
+  // Cold process restart simulation: brand-new Context restoring s1 from disk BEFORE sending any message!
+  const coldCtx = new Context()
+  await coldCtx.plugin(SessionPlugin)
+  await coldCtx.plugin(PromptService)
+  await coldCtx.plugin(llmPlugin)
+  await coldCtx.plugin(approvalPlugin)
+  await coldCtx.plugin(toolRegistryPlugin)
+  coldCtx.llm.registerAdapter("m2-test", {
+    model: "m2-model",
+    async call(): Promise<AssistantReply> {
+      throw new Error("cold restore must not call LLM")
+    },
+  })
+  await coldCtx.plugin(AgentPlugin, { provider: "m2-test" })
+  await coldCtx.plugin(systemPromptPlugin)
+  const restoredS1 = await coldCtx.sessions.restore(s1.sessionId)
+  await syncSystemPromptSections(coldCtx)
+  const coldUsage = coldCtx.agent.contextUsage(restoredS1.messages())
+  if (coldUsage.baselineKind !== "usage" || coldUsage.usedTokens !== afterUsage.usedTokens) {
+    throw new Error(
+      `cold restart before sending any message fell back to estimate: expected ${afterUsage.usedTokens}, got ${JSON.stringify(coldUsage)}`,
+    )
+  }
+  await coldCtx.sessions.close()
+  await coldCtx.fiber.dispose()
   console.log("session recovery, token meter, and instructions acceptance passed")
 } finally {
   await rm(wsDir, { recursive: true, force: true })

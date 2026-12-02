@@ -135,14 +135,14 @@ try {
     startedToolIds: ["child-read-1"],
   })
   renderer.render(state)
-  assert.ok(frame.includes("> subagent: Notes Inspector [running · 1 tool · read]"), frame)
+  assert.ok(frame.includes("● subagent: Notes Inspector [running · 1 tool · read]"), frame)
   assert.ok(!frame.includes("Reading notes.txt now."), "collapsed subagent must not show nested body")
 
   // Expand & switch to final completed trace -> cache invalidates and shows full nested trace + preview truncation
   state.toggleTool("call-delegate-1")
   state.setSubagentTrace("call-delegate-1", finalUpdate)
   renderer.render(state)
-  assert.ok(frame.includes("v subagent: Notes Inspector [done · 1 tool]"), frame)
+  assert.ok(frame.includes("● subagent: Notes Inspector [done · 1 tool]"), frame)
   assert.ok(frame.includes("│ task: Read notes.txt and summarize"), frame)
   assert.ok(frame.includes(`│ session: ${catalogEntry.data.childSessionId}`), frame)
   assert.ok(frame.includes("│   Reading notes.txt now."), frame)

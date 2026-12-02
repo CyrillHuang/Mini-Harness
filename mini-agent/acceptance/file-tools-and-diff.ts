@@ -301,9 +301,17 @@ try {
   // WITHOUT toggling Ctrl+E (collapsed by default):
   uiRenderer.render(uiState)
   plainRenderer.render(uiState)
+  assert.ok(!plainFrame.includes("user:"), "chat view should not render user: label")
+  assert.ok(!plainFrame.includes("assistant:"), "chat view should not render assistant: label")
+  assert.ok(plainFrame.includes("> Update src-app.ts and create twelve-lines.ts"), "user message should start with '> '")
+  assert.ok(frame.includes("\x1b[38;2;242;216;139m> Update"), "user message should render in pale yellow without background bar")
+  assert.ok(!frame.includes("\x1b[48;2;52;55;62m"), "user message must not render a background bar")
+  assert.ok(plainFrame.includes("● tool: edit"), "tool header should use dot instead of '>'")
+  assert.ok(frame.includes("\x1b[38;2;94;168;229mtool: edit\x1b[39m"), "tool header label should be sea blue")
+  assert.ok(frame.includes("\x1b[38;2;102;180;126m●\x1b[39m"), "successful tool dot should be green")
   assert.ok(frame.includes("src-app.ts"), "collapsed tool header should show file path")
-  assert.ok(frame.includes("\x1b[32m+3\x1b[39m"), "collapsed header should keep original green +added badge")
-  assert.ok(frame.includes("\x1b[31m-2\x1b[39m"), "collapsed header should keep original red -removed badge")
+  assert.ok(frame.includes("\x1b[38;2;102;180;126m+3\x1b[39m"), "collapsed header should color +added in TrueColor green")
+  assert.ok(frame.includes("\x1b[38;2;206;114;126m-2\x1b[39m"), "collapsed header should color -removed in TrueColor red")
   assert.ok(frame.includes("\x1b[48;2;54;43;44m"), "removed diff row should use DSH #362b2c background")
   assert.ok(frame.includes("\x1b[48;2;43;53;44m"), "added diff row should use DSH #2b352c background")
   assert.ok(frame.includes("\x1b[38;2;206;114;126mello"), "changed removed token should highlight in dusty rose")
@@ -335,6 +343,30 @@ try {
   uiRenderer.render(uiState)
   assert.ok(!frame.includes("raw_json_hidden"), "approval popup should show previewDiff rather than raw JSON")
   assert.ok(frame.includes("export const READY = true"))
+
+  // Verify tool dot colors for running (white) and error (red)
+  const dotState = new TuiState()
+  dotState.begin("Test dot states")
+  dotState.sync(
+    [
+      { role: "user", text: "Test dot states" },
+      {
+        role: "assistant",
+        text: "",
+        toolCalls: [
+          { id: "tc-run", name: "bash", arguments: JSON.stringify({ command: "echo 1", description: "run" }) },
+          { id: "tc-err", name: "read", arguments: JSON.stringify({ path: "missing.ts" }) },
+        ],
+      },
+      { role: "tool", toolCallId: "tc-err", text: "ENOENT", isError: true },
+    ],
+    [{ seq: 1, time: Date.now(), type: "tool/call", data: { id: "tc-run", name: "bash", arguments: "{}" } }],
+  )
+  let dotFrame = ""
+  const dotRenderer = new TuiRenderer((chunk) => { dotFrame = chunk }, colorTheme, () => 24, () => 90)
+  dotRenderer.render(dotState)
+  assert.ok(dotFrame.includes("\x1b[38;2;235;238;242m●\x1b[39m"), "running tool dot should be white")
+  assert.ok(dotFrame.includes("\x1b[38;2;206;114;126m●\x1b[39m"), "failed tool dot should be red")
 
   await runtime.dispose()
   await ctx.fiber.dispose()

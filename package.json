@@ -15,6 +15,7 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
-    "@deepseek-ai/cordis": "4.0.2"
+    "@deepseek-ai/cordis": "4.0.2",
+    "marked": "^18.4.0"
   }
 }

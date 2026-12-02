@@ -30,6 +30,7 @@ export type TokenMeter = {
 }
 
 export type UsageAnchoredTokenMeter = TokenMeter & {
+  hasAnchor(envelope?: RequestEnvelope): boolean
   measureDetails(
     messages: readonly Message[],
     envelope?: RequestEnvelope,
@@ -99,6 +100,9 @@ export function createUsageAnchoredTokenMeter(
 
   return {
     estimate: base.estimate,
+    hasAnchor(envelope) {
+      return Boolean(anchor && envelope && sameEnvelope(anchor.envelope, envelope))
+    },
     measure(messages, envelope) {
       return this.measureDetails(messages, envelope).totalTokens
     },
