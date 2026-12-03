@@ -6,21 +6,18 @@ A lightweight terminal AI coding agent built with TypeScript and [`@deepseek-ai/
 
 ## Quick Start
 
-Requires **Node.js >= 24** and **pnpm** (on Linux/WSL2, install `bubblewrap` for the default OS sandbox; installing `ripgrep` accelerates search).
+Requires **Node.js >= 24** and **pnpm** (on Linux/WSL2, install `bubblewrap` for the default OS sandbox).
 
 ```bash
 pnpm install
 pnpm run mini-agent
 ```
 
-Or link globally to launch directly in any project directory:
+Or link globally to run `mini-agent` directly in any project directory:
 
 ```bash
 pnpm link --global
-mini-agent                    # Start a new session in the current directory
-mini-agent -c                 # Continue the latest session in the current directory
-mini-agent -r                 # Pick a previous session to resume
-mini-agent -p "Summarize repo" [--json]  # Non-interactive headless mode (supports piped stdin)
+mini-agent
 ```
 
 Run `/provider` and `/model` inside the app to configure your API key and model.
@@ -30,7 +27,7 @@ Run `/provider` and `/model` inside the app to configure your API key and model.
 - **Multi-Provider**: Supports DeepSeek and Qwen via `/provider`, `/model`, and `/effort`.
 - **Safe Editing & Rollback**: Read-before-edit and external-change guards, unified diff previews, and `/undo` to revert the last turn's file changes.
 - **Sessions & Mid-turn Steer**: Persistent per-project sessions with crash recovery, manual/auto compaction (`/compact`), and live steering while running.
-- **Subagents & Code Search**: Concurrent read-only `explore` and isolated `worker` subagents, `.gitignore`-aware search (using `rg` when available), and background `bash` jobs.
+- **Subagents & Concurrency**: Concurrent read-only `explore` and isolated `worker` subagents with live traces and background `bash` jobs.
 
 ## Security
 
