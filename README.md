@@ -13,13 +13,21 @@ pnpm install
 pnpm run mini-agent
 ```
 
+Or link globally to run `mini-agent` directly in any project directory:
+
+```bash
+pnpm link --global
+mini-agent
+```
+
 Run `/provider` and `/model` inside the app to configure your API key and model.
 
 ## Features
 
-- **Multi-Provider**: Supports DeepSeek and Qwen via `/provider` and `/model`.
-- **Sessions & Auto Compaction**: Persistent per-project sessions with crash recovery, `/resume`, and automatic context compaction.
-- **Subagents & Concurrency**: Isolated `delegate` subagents with expandable live traces, concurrent read-only tools, and background `bash` jobs.
+- **Multi-Provider**: Supports DeepSeek and Qwen via `/provider`, `/model`, and `/effort`.
+- **Safe Editing & Rollback**: Read-before-edit and external-change guards, unified diff previews, and `/undo` to revert the last turn's file changes.
+- **Sessions & Mid-turn Steer**: Persistent per-project sessions with crash recovery, manual/auto compaction (`/compact`), and live steering while running.
+- **Subagents & Concurrency**: Concurrent read-only `explore` and isolated `worker` subagents with live traces and background `bash` jobs.
 
 ## Security
 
@@ -36,8 +44,9 @@ Run `/provider` and `/model` inside the app to configure your API key and model.
 | :--- | :--- |
 | `/provider` `/model` `/effort` | Switch provider, API key, model, and reasoning effort |
 | `/mode` `/permissions` `/sandbox` | Configure approval mode, L0 rules, and OS sandbox |
-| `/resume` `/rename` `/status` | Manage workspaces & sessions, inspect current status |
-| `/jobs` `/subagents` `/prompt` `/help` | Inspect jobs, subagents, system prompt, and commands |
+| `/resume` `/clear` `/compact` `/undo` | Switch sessions, start fresh, compact context, or undo the last turn |
+| `/rename` `/status` `/jobs` `/subagents` | Rename session and inspect runtime status, background jobs, and subagents |
+| `/prompt` `/help` | Inspect the active system prompt and available commands |
 
 ## Development
 

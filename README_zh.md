@@ -13,13 +13,21 @@ pnpm install
 pnpm run mini-agent
 ```
 
+也可以全局链接后，在任意项目目录下直接运行 `mini-agent`：
+
+```bash
+pnpm link --global
+mini-agent
+```
+
 启动后在应用内使用 `/provider` 和 `/model` 配置 API Key 与模型。
 
 ## 核心特性
 
-- **多提供商**：支持 DeepSeek 和千问（Qwen），通过 `/provider`、`/model` 切换。
-- **会话与自动压缩**：按项目持久化会话，支持崩溃恢复、`/resume` 切换与自动上下文压缩。
-- **子 Agent 与并发**：支持可实时展开的隔离 `delegate` 子 Agent、只读工具并发与后台 `bash` 任务。
+- **多提供商**：支持 DeepSeek 和千问（Qwen），通过 `/provider`、`/model`、`/effort` 切换。
+- **安全编辑与回滚**：支持先读后改与外部改动防覆盖保护、统一 Diff 预览，以及 `/undo` 一键撤回上一轮文件修改。
+- **会话与运行中纠偏**：按项目持久化会话，支持崩溃恢复、手动/自动上下文压缩（`/compact`），以及运行中直接输入插话纠偏。
+- **子 Agent 与并发**：支持只读并发的 `explore` 与读写隔离的 `worker` 子 Agent、实时展开进度与后台 `bash` 任务。
 
 ## 安全分层
 
@@ -36,8 +44,9 @@ pnpm run mini-agent
 | :--- | :--- |
 | `/provider` `/model` `/effort` | 切换服务商、API Key、模型与思考强度 |
 | `/mode` `/permissions` `/sandbox` | 切换审批模式、管理 L0 规则、配置 OS 沙箱 |
-| `/resume` `/rename` `/status` | 管理工作区与会话、重命名、查看状态 |
-| `/jobs` `/subagents` `/prompt` `/help` | 查看后台任务、子 Agent、提示词与帮助 |
+| `/resume` `/clear` `/compact` `/undo` | 切换会话、清空重开、手动压缩上下文、撤销上一轮改动 |
+| `/rename` `/status` `/jobs` `/subagents` | 重命名会话，查看状态、后台任务与子 Agent |
+| `/prompt` `/help` | 查看当前系统提示词与命令帮助 |
 
 ## 开发与验证
 
