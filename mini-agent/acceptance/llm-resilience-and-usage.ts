@@ -191,6 +191,63 @@ try {
     /timed out/,
   )
 
+  // 7. Non-streaming body read timeout classifies as retryable NETWORK (not PROVIDER),
+  //    while genuinely malformed JSON classifies as non-retryable PROVIDER
+  let timeoutBodyAttempts = 0
+  globalThis.fetch = async (_url, init) => {
+    timeoutBodyAttempts += 1
+    const reqSignal = init?.signal as AbortSignal | undefined
+    if (timeoutBodyAttempts === 1) {
+      const stalledBody = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const keepAlive = setTimeout(() => {}, 500)
+          reqSignal?.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(keepAlive)
+              controller.error(reqSignal.reason)
+            },
+            { once: true },
+          )
+        },
+      })
+      return new Response(stalledBody, { status: 200 })
+    }
+    return new Response(JSON.stringify({
+      choices: [{ message: { content: "recovered after body timeout" }, finish_reason: "stop" }],
+    }), { status: 200 })
+  }
+  const timeoutRetryAdapter = createOpenAICompatibleAdapter(
+    {
+      provider: "test-body-timeout",
+      baseUrlEnv: "TEST_BASE_URL",
+      apiKeyEnv: "TEST_API_KEY",
+      modelEnv: "TEST_MODEL",
+      contextWindowEnv: "TEST_CTX",
+      maxRetries: 2,
+      baseRetryDelayMs: 5,
+      timeoutMs: 40,
+    },
+    {
+      TEST_BASE_URL: "https://x.invalid/v1",
+      TEST_API_KEY: "secret",
+      TEST_MODEL: "test-model",
+      TEST_CTX: "65536",
+    },
+  )
+  const recoveredFromBodyTimeout = await timeoutRetryAdapter.call([{ role: "user", text: "summarize" }], [])
+  assert.equal(timeoutBodyAttempts, 2, "body read timeout must trigger automatic NETWORK retry")
+  assert.equal(recoveredFromBodyTimeout.text, "recovered after body timeout")
+
+  globalThis.fetch = async () => new Response("<html>not json</html>", { status: 200 })
+  let malformedCode = ""
+  try {
+    await callOpenAICompatibleModel({ baseUrl: "https://x.invalid", apiKey: "k" }, { model: "m", messages: [] })
+  } catch (error) {
+    malformedCode = (error as LlmRequestError).code
+  }
+  assert.equal(malformedCode, "PROVIDER", "genuinely malformed JSON must remain non-retryable PROVIDER")
+
   console.log("llm resilience and usage acceptance passed")
 } finally {
   globalThis.fetch = originalFetch

@@ -3,6 +3,7 @@ import { join, resolve } from "node:path"
 import type { Context } from "@deepseek-ai/cordis"
 import type { PreStepDecision } from "../agent/service.js"
 import { agentStateDir } from "../session/storage-path.js"
+import { discoverSkills, formatSkillsSection } from "./skills.js"
 
 const IGNORED_READ_ERRORS = new Set(["ENOENT", "EISDIR", "ENOTDIR", "EACCES"])
 
@@ -55,6 +56,9 @@ export async function syncSystemPromptSections(
   const appendText = await readOptionalText(join(stateDir, "APPEND_SYSTEM.md"))
   ctx.prompt.setSection("user:append", 400, appendText || undefined)
 
+  const skills = await discoverSkills({ workspacePath, stateDir })
+  ctx.prompt.setSection("skills:available", 450, formatSkillsSection(skills))
+
   if (workspacePath) {
     const contextPath = resolve(workspacePath, contextFileName)
     const contextContent = await readOptionalText(contextPath)
@@ -101,6 +105,7 @@ export const systemPromptPlugin = {
         for (const dispose of disposeRules.reverse()) dispose()
         ctx.prompt.setSection("deployment:persona", 0, undefined)
         ctx.prompt.setSection("user:append", 400, undefined)
+        ctx.prompt.setSection("skills:available", 450, undefined)
         ctx.prompt.setSection("workspace:context", 500, undefined)
         ctx.prompt.setSection("runtime:environment", 900, undefined)
       }

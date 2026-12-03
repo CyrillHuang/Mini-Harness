@@ -512,20 +512,43 @@ export class AgentPlugin extends Service {
     const systemPrompt = focus?.trim()
       ? `${SUMMARY_SYSTEM_PROMPT}\n\nAdditional user focus instructions (prioritize preserving these details):\n${focus.trim()}`
       : SUMMARY_SYSTEM_PROMPT
-    const reply = await this.context.llm.request(
-      this.options.provider,
-      transcript,
-      [],
-      signal,
-      systemPrompt,
-    )
+    // 压缩摘要优先走静默流式（按 chunk 重置空闲超时，避免大历史摘要触碰非流式 120s 硬超时），
+    // 并固定使用 medium 挡位兼顾摘要信息保真与响应速度。
+    const summaryOptions: LlmCallOptions = { effort: "medium" }
+    let replyText = ""
+    let hasToolCalls = false
+    if (this.context.llm.supportsStream(this.options.provider)) {
+      for await (const delta of this.context.llm.stream(
+        this.options.provider,
+        transcript,
+        [],
+        signal,
+        systemPrompt,
+        summaryOptions,
+      )) {
+        signal?.throwIfAborted()
+        if (delta.text) replyText += delta.text
+        if (delta.toolCalls?.length) hasToolCalls = true
+      }
+    } else {
+      const reply = await this.context.llm.request(
+        this.options.provider,
+        transcript,
+        [],
+        signal,
+        systemPrompt,
+        summaryOptions,
+      )
+      replyText = reply.text
+      hasToolCalls = Boolean(reply.toolCalls?.length)
+    }
     signal?.throwIfAborted()
 
-    if (reply.toolCalls?.length) {
+    if (hasToolCalls) {
       throw new Error("Summary model returned tool calls")
     }
 
-    const summary = reply.text.trim()
+    const summary = replyText.trim()
     if (summary.length === 0) {
       throw new Error("Summary model returned empty text")
     }

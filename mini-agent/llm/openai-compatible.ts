@@ -192,11 +192,21 @@ export async function callOpenAICompatibleModel(
 ): Promise<AssistantReply> {
   const response = await postChatCompletions(connection, request, signal)
 
-  let body: OpenAICompatibleResponse
+  let rawText: string
   try {
-    body = (await response.json()) as OpenAICompatibleResponse
+    rawText = await response.text()
   } catch (error) {
     if (signal?.aborted) throw error
+    throw createLlmRequestError({
+      message: errorMessage(error),
+      code: "NETWORK",
+    }, { cause: error })
+  }
+
+  let body: OpenAICompatibleResponse
+  try {
+    body = JSON.parse(rawText) as OpenAICompatibleResponse
+  } catch (error) {
     throw createLlmRequestError({
       message: `Invalid JSON response from LLM: ${errorMessage(error)}`,
       code: "PROVIDER",

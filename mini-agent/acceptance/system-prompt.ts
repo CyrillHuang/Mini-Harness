@@ -1,6 +1,6 @@
 import "./isolated-home.js"
 import assert from "node:assert/strict"
-import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Context } from "@deepseek-ai/cordis"
@@ -98,6 +98,58 @@ try {
   })
   const childSystem = childRuntime.context.prompt.assemble().system
   assert.ok(!childSystem.includes("Use delegate"), "disabled delegate tool must not emit its guideline")
+
+  // 6. Progressive SKILL.md discovery (.agents/skills, .mini-agent/skills, user skills, MINI_AGENT_SKILLS_DIRS)
+  const extraSkillRoot = await mkdtemp(join(tmpdir(), "mini-agent-extra-skills-"))
+  const prevSkillsEnv = process.env.MINI_AGENT_SKILLS_DIRS
+  try {
+    await mkdir(join(wsDirA, ".agents", "skills", "cls-debug"), { recursive: true })
+    await writeFile(
+      join(wsDirA, ".agents", "skills", "cls-debug", "SKILL.md"),
+      [
+        "---",
+        "name: cls-debug",
+        "description: >",
+        "  Diagnose Next.js Cumulative Layout Shift",
+        "  using Playwright traces.",
+        "---",
+        "",
+        "# Full Instructions",
+        "SECRET_BODY_THAT_MUST_NOT_BE_INLINED",
+      ].join("\n"),
+      "utf8",
+    )
+    await mkdir(join(extraSkillRoot, "extra-tool"), { recursive: true })
+    await writeFile(
+      join(extraSkillRoot, "extra-tool", "SKILL.md"),
+      "---\nname: extra-tool\ndescription: Custom external skill\n---\n\nBody text.\n",
+      "utf8",
+    )
+    process.env.MINI_AGENT_SKILLS_DIRS = extraSkillRoot
+
+    rctx.sessions.select(sA.sessionId)
+    await syncSystemPromptSections(rctx)
+    const withSkills = rctx.prompt.assemble().system
+
+    const idxAppendSkills = withSkills.indexOf("Always explain tradeoffs briefly.")
+    const idxSkillsSection = withSkills.indexOf("# Available Skills")
+    const idxProjectSkills = withSkills.indexOf("# Project Context")
+    assert.ok(idxSkillsSection > idxAppendSkills, "skills index must follow APPEND_SYSTEM.md")
+    assert.ok(idxProjectSkills > idxSkillsSection, "skills index must precede Project Context")
+    assert.ok(
+      withSkills.includes("Diagnose Next.js Cumulative Layout Shift using Playwright traces."),
+      "multiline YAML description must be extracted cleanly",
+    )
+    assert.ok(withSkills.includes("extra-tool"), "MINI_AGENT_SKILLS_DIRS skill must be discovered")
+    assert.ok(
+      !withSkills.includes("SECRET_BODY_THAT_MUST_NOT_BE_INLINED"),
+      "progressive disclosure must not inline full SKILL.md body into system prompt",
+    )
+  } finally {
+    if (prevSkillsEnv === undefined) delete process.env.MINI_AGENT_SKILLS_DIRS
+    else process.env.MINI_AGENT_SKILLS_DIRS = prevSkillsEnv
+    await rm(extraSkillRoot, { recursive: true, force: true })
+  }
 
   await childRuntime.dispose()
   await runtime.dispose()

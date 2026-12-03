@@ -31,14 +31,24 @@ await session.append({
 
 let streamRequests = 0
 let summaryRequests = 0
+let summaryEffort: string | undefined
+const emittedDeltas: string[] = []
 context.llm.registerAdapter("stream-overflow", {
   model: "stream-overflow-model",
   contextWindow: 1000,
   async call(): Promise<AssistantReply> {
-    summaryRequests += 1
-    return { role: "assistant", text: "summary text" }
+    throw new Error("streaming-capable adapter should stream summary instead of non-streaming call")
   },
-  async *stream(_messages, _tools, signal): AsyncGenerator<LlmDelta> {
+  async *stream(_messages, tools, signal, system, callOptions): AsyncGenerator<LlmDelta> {
+    if (tools.length === 0 && system?.includes("summarize conversation history")) {
+      summaryRequests += 1
+      summaryEffort = callOptions?.effort
+      yield { reasoning: "silent summary thought" }
+      yield { text: "summary " }
+      yield { text: "text" }
+      yield { finishReason: "stop" }
+      return
+    }
     streamRequests += 1
     if (streamRequests === 1) {
       yield { text: "discarded partial" }
@@ -57,6 +67,9 @@ const discarded: Array<{ turn: number; step: number }> = []
 const detach = context.on("agent/assistant-attempt-discard", (payload) => {
   discarded.push(payload)
 })
+const detachDelta = context.on("agent/assistant-delta", (delta) => {
+  if (delta.text) emittedDeltas.push(delta.text)
+})
 
 await context.plugin(AgentPlugin, {
   provider: "stream-overflow",
@@ -69,9 +82,16 @@ await context.plugin(AgentPlugin, {
 
 const result = await context.agent.run({ userText: "new question" })
 detach()
+detachDelta()
 
 if (streamRequests !== 2 || summaryRequests !== 1) {
   throw new Error(`unexpected request counts: stream=${streamRequests}, summary=${summaryRequests}`)
+}
+if (summaryEffort !== "medium") {
+  throw new Error(`expected summary effort=medium, got ${summaryEffort}`)
+}
+if (emittedDeltas.some((text) => text.includes("summary"))) {
+  throw new Error(`summary stream must stay silent, leaked deltas: ${JSON.stringify(emittedDeltas)}`)
 }
 if (discarded.length !== 1 || discarded[0]?.turn !== 1 || discarded[0]?.step !== 1) {
   throw new Error(`unexpected discarded attempts: ${JSON.stringify(discarded)}`)
