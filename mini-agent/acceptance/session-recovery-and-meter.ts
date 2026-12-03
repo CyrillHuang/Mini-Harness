@@ -221,6 +221,91 @@ try {
   }
   await coldCtx.sessions.close()
   await coldCtx.fiber.dispose()
+
+  // 4. Post-compaction anchor regression: retained pre-compaction assistant.usage.inputTokens must NOT
+  //    be re-anchored onto the compacted short surface (which previously caused afterTokens === beforeTokens
+  //    and immediate repeated compaction loops).
+  const compCtx = new Context()
+  await compCtx.plugin(SessionPlugin)
+  await compCtx.plugin(PromptService)
+  await compCtx.plugin(llmPlugin)
+  await compCtx.plugin(approvalPlugin)
+  await compCtx.plugin(toolRegistryPlugin)
+  compCtx.llm.registerAdapter("comp-anchor-test", {
+    model: "comp-anchor-model",
+    contextWindow: 131072,
+    async call(_messages, tools, _signal, system): Promise<AssistantReply> {
+      if (tools.length === 0 && system?.includes("summarize conversation history")) {
+        return { role: "assistant", text: "concise compacted summary", finishReason: "stop" }
+      }
+      return {
+        role: "assistant",
+        text: "post-compaction reply",
+        finishReason: "stop",
+        usage: { inputTokens: 25000, cachedInputTokens: 0, outputTokens: 20, totalTokens: 25020 },
+      }
+    },
+  })
+  await compCtx.plugin(AgentPlugin, {
+    provider: "comp-anchor-test",
+    compaction: { contextWindow: 131072, thresholdRatio: 0.8, retainRatio: 0.2 },
+  })
+  const compSession = compCtx.sessions.create({ cwd: wsDir, name: "comp-anchor" })
+  compCtx.sessions.select(compSession.sessionId)
+  for (let idx = 0; idx < 3; idx += 1) {
+    await compSession.append({
+      type: "user/message",
+      data: { role: "user", text: `turn ${idx}: ` + "x".repeat(4000) },
+      surfaceOp: "append",
+    })
+    await compSession.append({
+      type: "assistant/message",
+      data: {
+        role: "assistant",
+        text: `reply ${idx}: ` + "y".repeat(4000),
+        usage: { inputTokens: 107039, cachedInputTokens: 100000, outputTokens: 50, totalTokens: 107089 },
+      },
+      surfaceOp: "append",
+    })
+  }
+  const compEndEvents: Array<{ beforeTokens: number; afterTokens?: number }> = []
+  compCtx.on("agent/compaction-end", (payload) => {
+    compEndEvents.push({ beforeTokens: payload.beforeTokens, afterTokens: payload.afterTokens })
+  })
+  const compPlan = compSession.planCompaction(
+    "pressure",
+    { contextWindow: 131072, thresholdRatio: 0.5, retainRatio: 0.2 },
+    createUsageAnchoredTokenMeter(),
+  )
+  // Force a partial compaction plan that retains the tail assistant message carrying inputTokens=107039.
+  const partialPlan = compPlan ?? compSession.planCompaction(
+    "pressure",
+    { contextWindow: 5000, thresholdRatio: 0.5, retainRatio: 0.35 },
+    createUsageAnchoredTokenMeter(),
+  )
+  if (!partialPlan || partialPlan.retainedSeqs.length === 0) {
+    throw new Error("expected partial compaction plan with retained pre-compaction assistant message")
+  }
+  await compCtx.agent.compact(partialPlan)
+  const postCompactUsage = compCtx.agent.contextUsage()
+  if (postCompactUsage.baselineKind !== "estimated" || postCompactUsage.usedTokens >= 50000) {
+    throw new Error(
+      `post-compaction usage must stay estimated and drop sharply, got ${JSON.stringify(postCompactUsage)}`,
+    )
+  }
+  const lastCompEnd = compEndEvents.at(-1)
+  if (!lastCompEnd || lastCompEnd.afterTokens === undefined || lastCompEnd.afterTokens >= lastCompEnd.beforeTokens) {
+    throw new Error(`expected compaction-end afterTokens < beforeTokens, got ${JSON.stringify(lastCompEnd)}`)
+  }
+  // After a real post-compaction assistant reply, cold rehydration must anchor to the NEW 25000 usage.
+  await compCtx.agent.run({ userText: "continue after compaction" })
+  const rehydratedPost = compCtx.agent.contextUsage()
+  if (rehydratedPost.baselineKind !== "usage" || rehydratedPost.usedTokens < 25000 || rehydratedPost.usedTokens > 26000) {
+    throw new Error(`expected post-compaction reply to anchor around 25000, got ${JSON.stringify(rehydratedPost)}`)
+  }
+  await compCtx.sessions.close()
+  await compCtx.fiber.dispose()
+
   console.log("session recovery, token meter, and instructions acceptance passed")
 } finally {
   await rm(wsDir, { recursive: true, force: true })

@@ -207,6 +207,9 @@ const STEP_BUDGET_WRAPUP_MESSAGE: UserMessage = Object.freeze({
   text: "[Step budget reached] Do not call any more tools. Synthesize and return the best possible final answer or status report based strictly on the evidence and progress gathered so far.",
 })
 
+/** Phase-1 工具输出裁剪至少需把占用压低到阈值下方 15% 窗口空间，避免边际裁剪反复击穿前缀 KV Cache。 */
+const PRUNE_MIN_HEADROOM_RATIO = 0.15
+
 export class AgentPlugin extends Service {
   static inject = ["llm", "toolRegistry", "prompt", "sessions"]
 
@@ -709,6 +712,11 @@ export class AgentPlugin extends Service {
     }
 
     // 阶段 1：优先裁剪受保护尾部之前的旧大段非错误工具输出，零额外 LLM 调用且不丢失已读文件线索。
+    // 只有当裁剪能把上下文压低到阈值以下至少 15% 窗口余量时才接受，否则直接走全量压缩避免连环击穿 KV Cache。
+    const pruneTarget = Math.max(
+      0,
+      threshold - Math.floor(policy.contextWindow * PRUNE_MIN_HEADROOM_RATIO),
+    )
     const newlyPruned = selectToolOutputsToPrune(
       rawMessages,
       prunedIds,
@@ -720,7 +728,7 @@ export class AgentPlugin extends Service {
       const candidateIds = new Set(prunedIds)
       for (const id of newlyPruned) candidateIds.add(id)
       const candidateView = applyToolOutputPruning(rawMessages, candidateIds)
-      if (this.tokenMeter.measure(candidateView, envelope) < threshold) {
+      if (this.tokenMeter.measure(candidateView, envelope) <= pruneTarget) {
         this.prunedToolOutputs.set(this.session.sessionId, {
           generation: this.session.surfaceGeneration(),
           ids: candidateIds,
@@ -773,7 +781,13 @@ export class AgentPlugin extends Service {
     ) {
       return
     }
+    const replaceSeq = session.lastSurfaceReplaceSeq()
+    const surfaceEntries = replaceSeq >= 0 ? session.surfaceEntries() : undefined
     for (let i = baseMessages.length - 1; i >= 0; i -= 1) {
+      // 压缩保留的尾部消息携带的是压缩前的 inputTokens，绝不能拿来锚定压缩后的短上下文。
+      if (surfaceEntries && (surfaceEntries[i]?.seq ?? -1) <= replaceSeq) {
+        continue
+      }
       const msg = baseMessages[i]
       if (
         msg?.role === "assistant" &&

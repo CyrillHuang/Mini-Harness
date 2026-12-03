@@ -21,7 +21,7 @@ import {
   undoneTurnNumbers,
   validateToolCallPairs,
 } from "./projection.js"
-import type { ToolPairValidation } from "./projection.js"
+import type { SurfaceEntry, ToolPairValidation } from "./projection.js"
 import {
   compactionMessages as getCompactionMessages,
   planCompaction as buildCompactionPlan,
@@ -536,6 +536,23 @@ export class Session {
       ),
       0,
     )
+  }
+
+  /** 返回最近一次生效压缩替换（surfaceOp.op === "replace"）的日志序号，未发生过则返回 -1。 */
+  lastSurfaceReplaceSeq(): number {
+    const active = activeLogEntries(this.log)
+    for (let i = active.length - 1; i >= 0; i -= 1) {
+      const entry = active[i]
+      if (entry?.surfaceOp !== undefined && entry.surfaceOp !== "append") {
+        return entry.seq
+      }
+    }
+    return -1
+  }
+
+  /** 返回当前可见 surface 的带 seq 条目列表（与 messages() 一一对应）。 */
+  surfaceEntries(): SurfaceEntry[] {
+    return deriveSurfaceEntries(this.log)
   }
 
   /** 返回当前会话可用于模型请求的消息（Layer 2：应用压缩替换后的模型上下文视图）。 */

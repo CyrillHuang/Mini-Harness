@@ -29,6 +29,7 @@ export type ProviderSpec = Readonly<{
   label: string
   defaultBaseUrl: string
   defaultContextWindow: number
+  resolveContextWindow?: (model: string) => number
   baseUrlEnv: string
   apiKeyEnv: string
   modelEnv: string
@@ -59,6 +60,8 @@ export const PROVIDER_SPECS: Readonly<Record<SupportedProviderId, ProviderSpec>>
     label: "DeepSeek",
     defaultBaseUrl: "https://api.deepseek.com/v1",
     defaultContextWindow: 131072,
+    resolveContextWindow: (model) =>
+      /^(deepseek-flash|deepseek-v4)/i.test(model.trim()) ? 1_000_000 : 131072,
     baseUrlEnv: "DEEPSEEK_BASE_URL",
     apiKeyEnv: "DEEPSEEK_API_KEY",
     modelEnv: "DEEPSEEK_MODEL",
@@ -381,7 +384,9 @@ export class ProviderConfigService extends Service {
       apiKey,
       model,
       baseUrl: spec.defaultBaseUrl,
-      contextWindow: spec.defaultContextWindow,
+      contextWindow: spec.resolveContextWindow
+        ? spec.resolveContextWindow(model)
+        : spec.defaultContextWindow,
     }
   }
 

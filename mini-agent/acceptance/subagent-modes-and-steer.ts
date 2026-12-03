@@ -530,7 +530,7 @@ try {
     const seenRequests: Message[][] = []
     ctx.llm.registerAdapter("prune-test", {
       model: "mock-model",
-      contextWindow: 5500,
+      contextWindow: 7000,
       async call(messages): Promise<AssistantReply> {
         stepNum += 1
         seenRequests.push(messages.map((m) => ({ ...m })))
@@ -573,9 +573,9 @@ try {
       provider: "prune-test",
       compaction: {
         enabled: true,
-        contextWindow: 5500,
+        contextWindow: 7000,
         thresholdRatio: 0.75,
-        retainRatio: 0.25,
+        retainRatio: 0.35,
       },
     })
     const rctx = runtime.context
@@ -611,6 +611,70 @@ try {
       layer3Big1?.kind === "message" && layer3Big1.message.role === "tool" && layer3Big1.message.text.includes("file1_line_119"),
       "Layer 3 history must preserve full unpruned tool output",
     )
+
+    await runtime.dispose()
+    await ctx.fiber.dispose()
+  }
+
+  // 7. Pruning headroom guard: when Phase-1 pruning drops below threshold (< 4500)
+  //    but leaves < 15% window headroom (> 3600), skip marginal prefix-busting pruning
+  //    and fall straight through to Phase-2 compaction.
+  {
+    const med = Array.from({ length: 40 }, (_, i) => `export const med_${i} = "${"m".repeat(38)}"`).join("\n") + "\n"
+    const tail = Array.from({ length: 145 }, (_, i) => `export const tail_${i} = "${"t".repeat(42)}"`).join("\n") + "\n"
+    await writeFile(join(ws, "medium.ts"), med, "utf8")
+    await writeFile(join(ws, "tail.ts"), tail, "utf8")
+    const ctx = new Context()
+    await ctx.plugin(WorkspaceRegistry)
+    await ctx.plugin(llmPlugin)
+
+    let summaryCalls = 0
+    let stepNum = 0
+    ctx.llm.registerAdapter("prune-headroom-test", {
+      model: "prune-headroom-model",
+      contextWindow: 6000,
+      async call(_messages, tools, _signal, system): Promise<AssistantReply> {
+        if (tools.length === 0 && system?.includes("summarize conversation history")) {
+          summaryCalls += 1
+          return { role: "assistant", text: "compacted summary instead of marginal prune", finishReason: "stop" }
+        }
+        stepNum += 1
+        if (stepNum === 1) {
+          return {
+            role: "assistant",
+            text: "",
+            finishReason: "tool_calls",
+            toolCalls: [{ id: "h-read-1", name: "read", arguments: JSON.stringify({ path: "medium.ts" }) }],
+          }
+        }
+        if (stepNum === 2) {
+          return {
+            role: "assistant",
+            text: "",
+            finishReason: "tool_calls",
+            toolCalls: [{ id: "h-read-2", name: "read", arguments: JSON.stringify({ path: "tail.ts" }) }],
+          }
+        }
+        return { role: "assistant", text: "Headroom guard finished.", finishReason: "stop" }
+      },
+    })
+
+    const runtime = await installAgentRuntime(ctx, {
+      provider: "prune-headroom-test",
+      compaction: {
+        enabled: true,
+        contextWindow: 6000,
+        thresholdRatio: 0.75, // threshold = 4500, pruneTarget = 4500 - 900 = 3600
+        retainRatio: 0.4,
+      },
+    })
+    const rctx = runtime.context
+    const session = rctx.sessions.create({ cwd: ws, name: "Prune Headroom Guard" })
+    rctx.sessions.select(session.sessionId)
+
+    const res = await rctx.agent.run({ userText: "Read medium then tail" })
+    assert.equal(res.reason.kind, "completed")
+    assert.equal(summaryCalls, 1, "marginal pruning savings (<15% window headroom) must fall through to Phase-2 compaction")
 
     await runtime.dispose()
     await ctx.fiber.dispose()

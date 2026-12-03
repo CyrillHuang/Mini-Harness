@@ -85,9 +85,15 @@ try {
   assert.deepEqual(models, ["deepseek-chat", "deepseek-reasoner"])
 
   // 4. Select model & verify auth.json (0600, keys only) is separated from settings.json (no keys)
+  ctx1.providers.setModel("deepseek-flash")
+  assert.equal(ctx1.providers.getProvider("deepseek").contextWindow, 1_000_000)
+  assert.equal(ctx1.llm.modelInfo("deepseek").contextWindow, 1_000_000)
+
   ctx1.providers.setModel("deepseek-reasoner")
   assert.equal(ctx1.providers.activeProvider, "deepseek")
   assert.equal(ctx1.llm.modelInfo("deepseek").model, "deepseek-reasoner")
+  assert.equal(ctx1.providers.getProvider("deepseek").contextWindow, 131072)
+  assert.equal(ctx1.llm.modelInfo("deepseek").contextWindow, 131072)
 
   const stateDir = agentStateDir(cleanEnv)
   const authPath = join(stateDir, "auth.json")
