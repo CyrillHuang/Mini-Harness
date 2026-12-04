@@ -1,6 +1,7 @@
 import type { Context, Fiber } from "@deepseek-ai/cordis"
 import { JobService } from "../jobs/service.js"
 import { jobToolsPlugin } from "../jobs/plugin.js"
+import { attachMcpServers, type AttachedMcpHandle } from "../mcp/plugin.js"
 import { PromptService } from "../prompt/service.js"
 import { systemPromptPlugin } from "../prompt/system-prompt.js"
 import { SessionPlugin } from "../session/service.js"
@@ -61,6 +62,7 @@ export async function installAgentRuntime(
     await fiber
   }
 
+  let mcpHandle: AttachedMcpHandle | undefined
   try {
     await install(ctx.plugin(SessionPlugin))
     await install(ctx.plugin(PromptService))
@@ -83,8 +85,13 @@ export async function installAgentRuntime(
       inject: [...AGENT_RUNTIME_SERVICES, "llm"],
       apply() {},
     }))
+    const readyCtx = fibers.at(-1)?.ctx
+    if (toolProfile === "full" && readyCtx) {
+      mcpHandle = await attachMcpServers(readyCtx)
+    }
   } catch (error) {
     try {
+      await mcpHandle?.close()
       await disposeFibers(fibers)
     } catch (cleanupError) {
       throw new AggregateError(
@@ -104,10 +111,11 @@ export async function installAgentRuntime(
       if (disposed) return
       disposed = true
       const errors: unknown[] = []
-      // 先中止正在运行的 Agent 与后台任务并等待收敛，再关闭 Session 存储。
+      // 先中止正在运行的 Agent 与后台任务并等待收敛，再关闭 MCP 与 Session 存储。
       try {
         runtimeContext.agent.cancel("runtime disposed")
         await runtimeContext.jobs.close()
+        await mcpHandle?.close()
         await runtimeContext.agent.whenIdle()
       } catch (error) {
         errors.push(error)
