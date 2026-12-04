@@ -1,8 +1,8 @@
 import { spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { writeFileSync } from "node:fs"
+import { statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import type { JobService } from "../jobs/service.js"
 import type { JobOwner } from "../jobs/types.js"
 import type { Tool } from "../types.js"
@@ -21,14 +21,31 @@ export function createBashTool(
   jobs?: JobService,
   getOwner?: () => JobOwner | undefined,
 ): Tool {
+  const sessionCwds = new Map<string, { baseCwd: string; currentCwd: string }>()
+
+  const cwdKey = () => getOwner?.()?.sessionId ?? "__default__"
+
+  const resolveEffectiveCwd = (baseCwd: string): string => {
+    const entry = sessionCwds.get(cwdKey())
+    if (entry && entry.baseCwd === baseCwd && isExistingDirectory(entry.currentCwd)) {
+      return entry.currentCwd
+    }
+    return baseCwd
+  }
+
+  const recordPersistedCwd = (baseCwd: string, nextCwd: string | undefined): void => {
+    if (!nextCwd || !isExistingDirectory(nextCwd)) return
+    sessionCwds.set(cwdKey(), { baseCwd, currentCwd: nextCwd })
+  }
+
   return {
     schema: {
       type: "function",
       function: {
         name: "bash",
         description: jobs
-          ? "Execute a shell command and return its output. Set run_in_background for long-running commands."
-          : "Execute a shell command and return its output.",
+          ? "Execute a shell command and return its output (working directory persists across calls within a session). Set run_in_background for long-running commands."
+          : "Execute a shell command and return its output (working directory persists across calls within a session).",
         parameters: {
           type: "object",
           properties: {
@@ -67,6 +84,9 @@ export function createBashTool(
         throw new Error(`timeout_ms must be between 1 and ${MAX_TIMEOUT_MS}`)
       }
 
+      const baseCwd = resolve(cwd ?? process.cwd())
+      const effectiveCwd = resolveEffectiveCwd(baseCwd)
+
       if (background) {
         if (!jobs || !getOwner) {
           throw new Error("Background jobs are unavailable")
@@ -75,13 +95,17 @@ export function createBashTool(
         if (!owner) throw new Error("Background jobs require an active agent")
         signal?.throwIfAborted()
         const label = description.trim() ? `${description.trim()} ($ ${command})` : command
+        const bgCommand =
+          process.platform !== "win32" && effectiveCwd !== baseCwd && command.trim().length > 0
+            ? `cd ${posixShellQuote(effectiveCwd)} || exit $?\n${command}`
+            : command
         const job = jobs.start({
           kind: "bash",
           label,
           owner,
           run: ({ signal: jobSignal, write }) => runSpawnedCommand({
-            command,
-            cwd,
+            command: bgCommand,
+            cwd: baseCwd,
             signal: jobSignal,
             timeoutMs,
             onChunk: write,
@@ -90,26 +114,84 @@ export function createBashTool(
         return JSON.stringify({ kind: "background", jobId: job.id })
       }
 
-      const collector = createForegroundCollector()
+      const trackCwd = process.platform !== "win32" && command.trim().length > 0
+      const sentinel = trackCwd ? createCwdSentinel() : undefined
+      const wrappedCommand = sentinel
+        ? wrapCommandWithCwdCapture(command, baseCwd, effectiveCwd, sentinel)
+        : command
+      const collector = createForegroundCollector(sentinel)
       await runSpawnedCommand({
-        command,
-        cwd,
+        command: wrappedCommand,
+        cwd: baseCwd,
         signal,
         timeoutMs: timeoutMs ?? DEFAULT_TIMEOUT_MS,
         onChunk: collector.push,
-        formatErrorOutput: collector.finish,
+        formatErrorOutput: () => {
+          const res = collector.finish()
+          recordPersistedCwd(baseCwd, res.cwd)
+          return res.output
+        },
       })
-      return collector.finish()
+      const finished = collector.finish()
+      recordPersistedCwd(baseCwd, finished.cwd)
+      return finished.output
     },
   }
 }
 
-function createForegroundCollector() {
+type CwdSentinel = Readonly<{
+  prefix: string
+  suffix: string
+  pattern: RegExp
+}>
+
+function createCwdSentinel(): CwdSentinel {
+  const token = randomUUID().replace(/-/g, "")
+  const prefix = `__MINI_CWD_${token}__`
+  const suffix = "__MINI_CWD_END__"
+  return {
+    prefix,
+    suffix,
+    pattern: new RegExp(`\\r?\\n?${prefix}([^\\r\\n]*)${suffix}\\r?\\n?`),
+  }
+}
+
+function wrapCommandWithCwdCapture(
+  command: string,
+  baseCwd: string,
+  effectiveCwd: string,
+  sentinel: CwdSentinel,
+): string {
+  const cdPrefix = effectiveCwd !== baseCwd
+    ? `cd ${posixShellQuote(effectiveCwd)} || exit $?\n`
+    : ""
+  return (
+    `${cdPrefix}{\n${command}\n}\n` +
+    `__mini_rc=$?\n` +
+    `printf '\\n${sentinel.prefix}%s${sentinel.suffix}\\n' "$(pwd -P)"\n` +
+    `exit $__mini_rc`
+  )
+}
+
+function posixShellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`
+}
+
+function isExistingDirectory(dirPath: string): boolean {
+  try {
+    return statSync(dirPath).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+function createForegroundCollector(sentinel?: CwdSentinel) {
   let totalChars = 0
   let head = ""
   let tail = ""
   let spillBuffer = ""
   let spillTruncated = false
+  let cached: { output: string; cwd?: string } | undefined
 
   return {
     push(chunk: string): void {
@@ -134,25 +216,47 @@ function createForegroundCollector() {
         spillTruncated = true
       }
     },
-    finish(): string {
-      if (totalChars <= MAX_FOREGROUND_OUTPUT_CHARS) {
-        return spillBuffer
+    finish(): { output: string; cwd?: string } {
+      if (cached) return cached
+
+      let extractedCwd: string | undefined
+      let sentinelChars = 0
+      if (sentinel) {
+        const tailMatch = tail.match(sentinel.pattern)
+        if (tailMatch) {
+          extractedCwd = tailMatch[1]?.trim() || undefined
+          sentinelChars = tailMatch[0].length
+          tail = tail.replace(sentinel.pattern, "")
+        }
+        head = head.replace(sentinel.pattern, "")
+        spillBuffer = spillBuffer.replace(sentinel.pattern, "")
       }
+
+      const effectiveTotalChars = Math.max(0, totalChars - sentinelChars)
+      if (effectiveTotalChars <= MAX_FOREGROUND_OUTPUT_CHARS) {
+        cached = { output: spillBuffer, cwd: extractedCwd }
+        return cached
+      }
+
       let spillPath: string | undefined
       try {
         spillPath = join(tmpdir(), `mini-agent-bash-${randomUUID().slice(0, 8)}.log`)
         const content = spillTruncated
-          ? `${spillBuffer}\n\n[Spill file truncated at ${MAX_SPILL_CHARS} characters; total output was ${totalChars} characters]\n`
+          ? `${spillBuffer}\n\n[Spill file truncated at ${MAX_SPILL_CHARS} characters; total output was ${effectiveTotalChars} characters]\n`
           : spillBuffer
         writeFileSync(spillPath, content, "utf8")
       } catch {
         spillPath = undefined
       }
-      const omitted = Math.max(0, totalChars - head.length - tail.length)
+      const omitted = Math.max(0, effectiveTotalChars - head.length - tail.length)
       const locationNote = spillPath
         ? `; full output saved to ${spillPath} (use read to inspect)`
         : ""
-      return `${head}\n\n[... omitted ${omitted} characters${locationNote} ...]\n\n${tail}`
+      cached = {
+        output: `${head}\n\n[... omitted ${omitted} characters${locationNote} ...]\n\n${tail}`,
+        cwd: extractedCwd,
+      }
+      return cached
     },
   }
 }

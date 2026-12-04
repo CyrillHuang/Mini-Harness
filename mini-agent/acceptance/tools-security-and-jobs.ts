@@ -9,6 +9,7 @@ import { PromptService } from "../prompt/service.js"
 import { approvalPlugin } from "../tools/approval.js"
 import { basicToolsPlugin } from "../tools/basic.js"
 import { createGlobTool, createGrepTool } from "../tools/explore.js"
+import { createBashTool } from "../tools/bash.js"
 import { toolPolicyPlugin } from "../tools/policy.js"
 import { toolRegistryPlugin } from "../tools/registry.js"
 import { workspaceGuardPlugin } from "../tools/workspace-guard.js"
@@ -194,6 +195,86 @@ try {
   const spilled = await readFile(spillMatch[1], "utf8")
   assert.ok(spilled.includes("HUGE_MIDDLE_NEEDLE"), "spilled file must contain omitted middle output")
   await rm(spillMatch[1], { force: true })
+
+  // 7b. bash persists working directory across foreground calls, preserves exact output,
+  //     falls back gracefully when the persisted dir is deleted, and isolates across sessions
+  const subDir = join(wsDir, "sub", "nested")
+  await mkdir(subDir, { recursive: true })
+  const removeAllowCwd = ctx.on("approval/request", async () => "allowed-once")
+  const cdRes = await ctx.toolRegistry.execute({
+    id: "b-cwd-1",
+    name: "bash",
+    arguments: JSON.stringify({
+      command: "cd sub/nested && printf 'in-sub'",
+      description: "cd into nested subdir",
+    }),
+  }, { cwd: wsDir })
+  assert.equal(cdRes.isError, false)
+  assert.equal(cdRes.text, "in-sub", "cwd sentinel must not leak into output or add trailing newlines")
+
+  const pwdRes = await ctx.toolRegistry.execute({
+    id: "b-cwd-2",
+    name: "bash",
+    arguments: JSON.stringify({
+      command: "pwd -P",
+      description: "verify persisted cwd",
+    }),
+  }, { cwd: wsDir })
+  assert.equal(pwdRes.isError, false)
+  assert.ok(
+    pwdRes.text.trim().endsWith("/sub/nested"),
+    `expected persisted cwd ending in /sub/nested, got: ${JSON.stringify(pwdRes.text)}`,
+  )
+
+  const badCd = await ctx.toolRegistry.execute({
+    id: "b-cwd-bad",
+    name: "bash",
+    arguments: JSON.stringify({
+      command: "cd /definitely-does-not-exist-mini-harness",
+      description: "failed cd should preserve prior cwd",
+    }),
+  }, { cwd: wsDir })
+  assert.equal(badCd.isError, true)
+  const stillSub = await ctx.toolRegistry.execute({
+    id: "b-cwd-3",
+    name: "bash",
+    arguments: JSON.stringify({
+      command: "pwd -P",
+      description: "verify cwd unchanged after failed cd",
+    }),
+  }, { cwd: wsDir })
+  assert.ok(stillSub.text.trim().endsWith("/sub/nested"))
+
+  // Deleting the persisted subdir must gracefully fall back to base workspace cwd
+  await rm(subDir, { recursive: true, force: true })
+  const fallbackPwd = await ctx.toolRegistry.execute({
+    id: "b-cwd-fallback",
+    name: "bash",
+    arguments: JSON.stringify({
+      command: "pwd -P",
+      description: "verify fallback after persisted dir deleted",
+    }),
+  }, { cwd: wsDir })
+  removeAllowCwd()
+  assert.equal(fallbackPwd.isError, false, `deleted persisted dir should fall back cleanly: ${fallbackPwd.text}`)
+  assert.ok(!fallbackPwd.text.trim().endsWith("/sub/nested"))
+
+  // Session isolation: cd in session-A must not leak into session-B
+  const isoDir = join(wsDir, "iso-a")
+  await mkdir(isoDir, { recursive: true })
+  let activeSid = "session-A"
+  const sessionBash = createBashTool(undefined, () => ({
+    sessionId: activeSid,
+    status: "running",
+    inject() {},
+    followup() {},
+  }))
+  await sessionBash.execute({ command: "cd iso-a", description: "cd in session A" }, undefined, wsDir)
+  const pwdA = String(await sessionBash.execute({ command: "pwd -P", description: "pwd A" }, undefined, wsDir)).trim()
+  assert.ok(pwdA.endsWith("/iso-a"), `session A should stay in iso-a, got ${pwdA}`)
+  activeSid = "session-B"
+  const pwdB = String(await sessionBash.execute({ command: "pwd -P", description: "pwd B" }, undefined, wsDir)).trim()
+  assert.ok(!pwdB.endsWith("/iso-a"), `session B must remain isolated from session A cwd, got ${pwdB}`)
 
   // 8. .gitignore awareness in JS fallback (root + nested + !negation + anchored + dir-only + subdir ancestor rules)
   const giDir = await mkdtemp(join(tmpdir(), "mini-agent-gitignore-"))
