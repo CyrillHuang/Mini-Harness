@@ -22,6 +22,8 @@ export const CORE_GUIDELINES: readonly string[] = [
   "Be concise and direct in your responses; match the user's language.",
   "Show file paths clearly when referencing or modifying files.",
   "Never fabricate file contents, command outputs, or test results—verify with tools.",
+  "Before finishing, verify every requested file path, output format, edge case, and acceptance check on disk rather than assuming completion.",
+  "When a command exits non-zero or a check fails, diagnose the root cause, fix it, and re-run verification instead of stopping early.",
   "Stay within the user's request and avoid unrelated refactors.",
 ]
 
@@ -32,7 +34,12 @@ export type SystemPromptPluginOptions = {
   contextFileName?: string
   /** 覆盖用户状态目录（测试隔离用）。 */
   stateDir?: string
+  /** 自定义时间源（测试跨午夜冻结行为用）。 */
+  now?: () => Date
 }
+
+/** 按 Session 实例冻结首次同步时的本地日期，避免跨午夜 00:00 改动 System Prompt 击穿整条会话的 KV Cache。 */
+const frozenSessionDates = new WeakMap<object, string>()
 
 /**
  * 按 Pi 分段约定实时同步 System Prompt：
@@ -48,7 +55,9 @@ export async function syncSystemPromptSections(
 ): Promise<void> {
   const stateDir = options.stateDir ?? agentStateDir()
   const contextFileName = options.contextFileName ?? "AGENTS.md"
-  const workspacePath = options.workspacePath ?? ctx.sessions.currentOrUndefined()?.cwd
+  const currentSession = ctx.sessions.currentOrUndefined()
+  const workspacePath = options.workspacePath ?? currentSession?.cwd
+  const dateStr = resolveSessionDate(currentSession, options.now)
 
   const customPreamble = await readOptionalText(join(stateDir, "SYSTEM.md"))
   ctx.prompt.setSection("deployment:persona", 0, customPreamble || DEFAULT_PREAMBLE)
@@ -72,11 +81,11 @@ export async function syncSystemPromptSections(
     ctx.prompt.setSection(
       "runtime:environment",
       900,
-      `Current date: ${formatLocalDate()}\nCurrent working directory: ${workspacePath}`,
+      `Current date: ${dateStr}\nCurrent working directory: ${workspacePath}`,
     )
   } else {
     ctx.prompt.setSection("workspace:context", 500, undefined)
-    ctx.prompt.setSection("runtime:environment", 900, `Current date: ${formatLocalDate()}`)
+    ctx.prompt.setSection("runtime:environment", 900, `Current date: ${dateStr}`)
   }
 }
 
@@ -121,6 +130,15 @@ async function readOptionalText(filePath: string): Promise<string> {
     if (code && IGNORED_READ_ERRORS.has(code)) return ""
     throw error
   }
+}
+
+function resolveSessionDate(session: object | undefined, now?: () => Date): string {
+  if (!session) return formatLocalDate(now ? now() : new Date())
+  const cached = frozenSessionDates.get(session)
+  if (cached) return cached
+  const dateStr = formatLocalDate(now ? now() : new Date())
+  frozenSessionDates.set(session, dateStr)
+  return dateStr
 }
 
 function formatLocalDate(now = new Date()): string {

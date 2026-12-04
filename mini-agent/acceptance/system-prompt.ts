@@ -151,6 +151,38 @@ try {
     await rm(extraSkillRoot, { recursive: true, force: true })
   }
 
+  // 7. Midnight date freeze per session (prevents 100% KV cache invalidation across 00:00)
+  //    + delivery self-check guidelines in default prompt
+  assert.ok(
+    assembled.system.includes("verify every requested file path"),
+    "default guidelines should instruct verifying requested deliverables on disk",
+  )
+  assert.ok(
+    assembled.system.includes("non-zero"),
+    "default guidelines should instruct diagnosing non-zero exits or failing checks",
+  )
+  const sMidnight = rctx.sessions.create({ cwd: wsDirA, name: "midnight-freeze" })
+  rctx.sessions.select(sMidnight.sessionId)
+  await syncSystemPromptSections(rctx, { now: () => new Date(2026, 11, 3, 23, 59, 0) })
+  const beforeMidnight = rctx.prompt.assemble().system
+  assert.ok(beforeMidnight.includes("Current date: 2026-12-03"))
+
+  await syncSystemPromptSections(rctx, { now: () => new Date(2026, 11, 4, 0, 1, 0) })
+  const afterMidnightSameSession = rctx.prompt.assemble().system
+  assert.ok(
+    afterMidnightSameSession.includes("Current date: 2026-12-03"),
+    "same session crossing midnight must keep its frozen start date for prompt cache stability",
+  )
+
+  const sNextDay = rctx.sessions.create({ cwd: wsDirA, name: "next-day" })
+  rctx.sessions.select(sNextDay.sessionId)
+  await syncSystemPromptSections(rctx, { now: () => new Date(2026, 11, 4, 0, 1, 0) })
+  const nextDaySession = rctx.prompt.assemble().system
+  assert.ok(
+    nextDaySession.includes("Current date: 2026-12-04"),
+    "a new session created on the next day must pick up the new local date",
+  )
+
   await childRuntime.dispose()
   await runtime.dispose()
   await ctx.fiber.dispose()
