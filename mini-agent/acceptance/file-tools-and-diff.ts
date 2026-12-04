@@ -6,7 +6,10 @@ import { join } from "node:path"
 import { Context } from "@deepseek-ai/cordis"
 import { installAgentRuntime } from "../agent/runtime.js"
 import { WorkspaceRegistry } from "../core/workspace.js"
+import { createOpenAICompatibleRequest } from "../llm/openai-compatible.js"
 import { llmPlugin } from "../llm/service.js"
+import { createTokenMeter } from "../session/token-meter.js"
+import { applyToolOutputPruning } from "../session/tool-pruning.js"
 import { buildUnifiedDiff } from "../tools/diff.js"
 import type { ApprovalRequest } from "../tools/permission.js"
 import { saveApprovalMode } from "../tools/permission-rules.js"
@@ -433,6 +436,105 @@ try {
   dotRenderer.render(dotState)
   assert.ok(dotFrame.includes("\x1b[38;2;235;238;242m●\x1b[39m"), "running tool dot should be white")
   assert.ok(dotFrame.includes("\x1b[38;2;206;114;126m●\x1b[39m"), "failed tool dot should be red")
+
+  // 8. Multimodal image read: PNG returns image attachment, non-image binary still rejected,
+  //    OpenAI-compatible request serializes multipart image_url, token meter prices image,
+  //    and Observation Masking strips image bytes when pruned.
+  const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+  await writeFile(join(ws, "render.png"), Buffer.from(pngBase64, "base64"))
+  await writeFile(join(ws, "opaque.bin"), Buffer.from([0x00, 0x01, 0x02, 0x03, 0x04]))
+
+  const imgRead = await rctx.toolRegistry.execute(
+    { id: "r-img", name: "read", arguments: JSON.stringify({ path: "render.png" }) },
+    { cwd: ws },
+  )
+  assert.equal(imgRead.isError, false, `PNG read should succeed, got: ${imgRead.text}`)
+  assert.ok(imgRead.text.includes("render.png") && imgRead.text.includes("image/png"))
+  assert.equal(imgRead.images?.length, 1, "PNG read must attach 1 image")
+  assert.equal(imgRead.images?.[0]?.mimeType, "image/png")
+  assert.equal(imgRead.images?.[0]?.data, pngBase64)
+
+  const binRead = await rctx.toolRegistry.execute(
+    { id: "r-bin", name: "read", arguments: JSON.stringify({ path: "opaque.bin" }) },
+    { cwd: ws },
+  )
+  assert.equal(binRead.isError, true)
+  assert.ok(binRead.text.includes("Cannot read binary file as text"))
+
+  const toolMsgWithImage = {
+    role: "tool" as const,
+    toolCallId: "r-img",
+    text: imgRead.text,
+    isError: false,
+    images: imgRead.images,
+  }
+  const reqPayload = createOpenAICompatibleRequest("deepseek-flash", [
+    { role: "user", text: "Inspect render.png" },
+    {
+      role: "assistant",
+      text: "",
+      toolCalls: [{ id: "r-img", name: "read", arguments: JSON.stringify({ path: "render.png" }) }],
+    },
+    toolMsgWithImage,
+  ], [])
+  const serializedTool = reqPayload.messages.at(-1) as { role: string; content: unknown }
+  assert.equal(serializedTool.role, "tool")
+  assert.ok(Array.isArray(serializedTool.content), "tool message with images must serialize as multipart array")
+  const imgPart = (serializedTool.content as Array<{ type?: string; image_url?: { url?: string } }>).find(
+    (part) => part.type === "image_url",
+  )
+  assert.equal(imgPart?.image_url?.url, `data:image/png;base64,${pngBase64}`)
+
+  const meter = createTokenMeter()
+  const imgTokens = meter.estimate(toolMsgWithImage)
+  const textOnlyTokens = meter.estimate({ role: "tool", toolCallId: "r-img", text: imgRead.text, isError: false })
+  assert.ok(imgTokens - textOnlyTokens >= 1000, `expected image attachment token cost >= 1000, got ${imgTokens - textOnlyTokens}`)
+
+  const prunedMsgs = applyToolOutputPruning(
+    [
+      {
+        role: "assistant",
+        text: "",
+        toolCalls: [{ id: "r-img", name: "read", arguments: JSON.stringify({ path: "render.png" }) }],
+      },
+      toolMsgWithImage,
+    ],
+    new Set(["r-img"]),
+  )
+  const prunedImgMsg = prunedMsgs[1]
+  assert.ok(prunedImgMsg?.role === "tool" && !prunedImgMsg.images?.length, "pruning must strip image attachment bytes")
+
+  // End-to-end agent turn: read("render.png") persists images in session and delivers them to next LLM step
+  let observedToolImages = 0
+  const imgCtx = new Context()
+  await imgCtx.plugin(WorkspaceRegistry)
+  await imgCtx.plugin(llmPlugin)
+  let imgStep = 0
+  imgCtx.llm.registerAdapter("img-e2e", {
+    model: "img-model",
+    async call(messages): Promise<AssistantReply> {
+      imgStep += 1
+      if (imgStep === 1) {
+        return {
+          role: "assistant",
+          text: "",
+          finishReason: "tool_calls",
+          toolCalls: [{ id: "e2e-img-1", name: "read", arguments: JSON.stringify({ path: "render.png" }) }],
+        }
+      }
+      const toolMsg = messages.find((m) => m.role === "tool" && m.toolCallId === "e2e-img-1")
+      if (toolMsg?.role === "tool") observedToolImages = toolMsg.images?.length ?? 0
+      return { role: "assistant", text: "Saw a red pixel.", finishReason: "stop" }
+    },
+  })
+  const imgRuntime = await installAgentRuntime(imgCtx, { provider: "img-e2e" })
+  const imgSession = imgRuntime.context.sessions.create({ cwd: ws, name: "Image E2E" })
+  imgRuntime.context.sessions.select(imgSession.sessionId)
+  const imgTurn = await imgRuntime.context.agent.run({ userText: "Inspect render.png" })
+  assert.equal(imgTurn.reason.kind, "completed")
+  assert.equal(observedToolImages, 1, "agent loop must deliver image attachment from read tool to next LLM step")
+  await imgRuntime.dispose()
+  await imgCtx.fiber.dispose()
 
   await runtime.dispose()
   await ctx.fiber.dispose()

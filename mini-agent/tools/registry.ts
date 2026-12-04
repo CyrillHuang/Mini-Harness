@@ -211,7 +211,7 @@ export class ToolRegistry extends Service {
     return finalResult
   }
 
-  /** 执行工具本体，并把正常返回值规范化成文本结果。 */
+  /** 执行工具本体，并把正常返回值规范化成统一结果（支持纯文本或带图片附件的结构化结果）。 */
   private async executeBody(
     tool: Tool,
     args: Record<string, unknown>,
@@ -221,6 +221,9 @@ export class ToolRegistry extends Service {
     options.signal?.throwIfAborted()
     const value = await tool.execute(args, options.signal, options.cwd, callId)
     options.signal?.throwIfAborted()
+    if (isStructuredToolResult(value)) {
+      return normalizeResult(value)
+    }
     return { text: String(value), isError: false }
   }
 }
@@ -296,10 +299,35 @@ function matchesJsonType(value: unknown, expected: string): boolean {
   }
 }
 
+function isStructuredToolResult(value: unknown): value is ToolExecutionResult {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    typeof (value as Partial<ToolExecutionResult>).text === "string" &&
+    typeof (value as Partial<ToolExecutionResult>).isError === "boolean"
+  )
+}
+
 function normalizeResult(result: ToolExecutionResult): ToolExecutionResult {
+  const images = Array.isArray(result.images) && result.images.length > 0
+    ? Object.freeze(
+        result.images
+          .filter(
+            (img) =>
+              img &&
+              typeof img === "object" &&
+              typeof img.mimeType === "string" &&
+              typeof img.data === "string" &&
+              img.data.length > 0,
+          )
+          .map((img) => Object.freeze({ mimeType: img.mimeType, data: img.data })),
+      )
+    : undefined
   return {
     text: String(result.text ?? ""),
     isError: Boolean(result.isError),
+    ...(images && images.length > 0 ? { images } : {}),
   }
 }
 

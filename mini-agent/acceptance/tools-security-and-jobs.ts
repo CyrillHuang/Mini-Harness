@@ -139,7 +139,15 @@ try {
     throw new Error("JobService.list(otherSession) leaked another session's job")
   }
 
-  // 7. bash foreground timeout works
+  // 7. bash foreground timeout works + default timeout is 120s + head/tail output preservation & spill
+  const bashSchema = ctx.toolRegistry.schemas().find((s) => s.function.name === "bash")
+  assert.ok(bashSchema, "bash tool should be registered")
+  const timeoutDesc = String(
+    ((bashSchema.function.parameters as { properties?: Record<string, { description?: string }> })
+      .properties?.timeout_ms?.description) ?? "",
+  )
+  assert.ok(timeoutDesc.includes("120000"), `expected default bash timeout 120000ms, got: ${timeoutDesc}`)
+
   const removeAllow = ctx.on("approval/request", async () => "allowed-once")
   const timedOut = await ctx.toolRegistry.execute({
     id: "b1",
@@ -150,10 +158,42 @@ try {
       timeout_ms: 80,
     }),
   }, { cwd: wsDir })
-  removeAllow()
   if (!timedOut.isError || !timedOut.text.includes("timed out")) {
     throw new Error(`bash timeout did not trigger: ${JSON.stringify(timedOut)}`)
   }
+
+  // Non-zero exit with > 10 KiB output must keep BOTH first error line and trailing summary (not 4KB tail only)
+  const failedLong = await ctx.toolRegistry.execute({
+    id: "b-fail-headtail",
+    name: "bash",
+    arguments: JSON.stringify({
+      command: `${JSON.stringify(process.execPath)} -e 'console.log("FIRST_ROOT_CAUSE_ERROR"); for (let i = 0; i < 300; i++) console.log("pad_line_" + i + "_" + "x".repeat(40)); console.log("FINAL_SUMMARY_LINE"); process.exit(1)'`,
+      description: "non-zero exit output preservation",
+    }),
+  }, { cwd: wsDir })
+  assert.equal(failedLong.isError, true)
+  assert.ok(failedLong.text.includes("FIRST_ROOT_CAUSE_ERROR"), "non-zero exit must preserve initial error output")
+  assert.ok(failedLong.text.includes("FINAL_SUMMARY_LINE"), "non-zero exit must preserve trailing summary")
+
+  // Very large (> 64 KiB) output must preserve head + tail and spill complete output to a readable log file
+  const hugeOut = await ctx.toolRegistry.execute({
+    id: "b-huge-spill",
+    name: "bash",
+    arguments: JSON.stringify({
+      command: `${JSON.stringify(process.execPath)} -e 'console.log("HUGE_HEAD_MARKER"); for (let i = 0; i < 600; i++) console.log("row_" + i + "_" + "a".repeat(60)); console.log("HUGE_MIDDLE_NEEDLE"); for (let i = 0; i < 900; i++) console.log("row2_" + i + "_" + "b".repeat(60)); console.log("HUGE_TAIL_MARKER")'`,
+      description: "large output head/tail spill test",
+    }),
+  }, { cwd: wsDir })
+  removeAllow()
+  assert.equal(hugeOut.isError, false)
+  assert.ok(hugeOut.text.includes("HUGE_HEAD_MARKER"), "large output must keep head")
+  assert.ok(hugeOut.text.includes("HUGE_TAIL_MARKER"), "large output must keep tail")
+  assert.ok(!hugeOut.text.includes("HUGE_MIDDLE_NEEDLE"), "middle should be omitted from inline response")
+  const spillMatch = hugeOut.text.match(/saved to (\S+)/)
+  assert.ok(spillMatch?.[1], `large output must report saved spill path, got:\n${hugeOut.text.slice(16000, 17000)}`)
+  const spilled = await readFile(spillMatch[1], "utf8")
+  assert.ok(spilled.includes("HUGE_MIDDLE_NEEDLE"), "spilled file must contain omitted middle output")
+  await rm(spillMatch[1], { force: true })
 
   // 8. .gitignore awareness in JS fallback (root + nested + !negation + anchored + dir-only + subdir ancestor rules)
   const giDir = await mkdtemp(join(tmpdir(), "mini-agent-gitignore-"))

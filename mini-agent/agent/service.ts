@@ -1015,6 +1015,7 @@ export class AgentPlugin extends Service {
         toolCallId: completion.call.id,
         text: result.text,
         isError: result.isError,
+        ...(result.images?.length ? { images: result.images } : {}),
       },
       surfaceOp: "append",
     })

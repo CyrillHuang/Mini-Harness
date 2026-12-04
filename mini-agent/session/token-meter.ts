@@ -45,6 +45,8 @@ export type UsageAnchoredTokenMeter = TokenMeter & {
   reset(): void
 }
 
+const IMAGE_ESTIMATE_TOKENS = 1000
+
 /** 创建不依赖具体模型 tokenizer 的保守估算器（对 ASCII 与 CJK 分别加权）。 */
 export function createTokenMeter(
   charsPerToken = 4,
@@ -55,8 +57,13 @@ export function createTokenMeter(
 
   return {
     estimate(message, options) {
+      const imageTokens =
+        message.role === "tool" && message.images?.length
+          ? message.images.length * IMAGE_ESTIMATE_TOKENS
+          : 0
       const baseTokens =
         estimateTextTokens(messageContent(message), charsPerToken) +
+        imageTokens +
         blockOverhead +
         roleOverhead
       if (options?.includeReasoning && message.role === "assistant" && message.reasoning) {

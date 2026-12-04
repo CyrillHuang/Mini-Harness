@@ -25,8 +25,9 @@ export function applyToolOutputPruning(
     if (message.role !== "tool" || !prunedIds.has(message.toolCallId)) {
       return message
     }
+    const { images: _droppedImages, ...rest } = message
     return {
-      ...message,
+      ...rest,
       text: formatPrunedPlaceholder(callIndex.get(message.toolCallId), message.text),
     }
   })
@@ -83,7 +84,7 @@ export function selectToolOutputsToPrune(
       message?.role === "tool" &&
       !message.isError &&
       !alreadyPruned.has(message.toolCallId) &&
-      message.text.length >= MIN_PRUNE_CHARS
+      (message.text.length >= MIN_PRUNE_CHARS || Boolean(message.images?.length))
     ) {
       selected.push(message.toolCallId)
     }

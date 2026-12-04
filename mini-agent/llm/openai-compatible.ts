@@ -692,6 +692,20 @@ function toOpenAICompatibleMessage(message: Message, includeReasoning = false) {
     }
   }
 
+  if (!message.isError && message.images?.length) {
+    return {
+      role: "tool" as const,
+      tool_call_id: message.toolCallId,
+      content: [
+        { type: "text" as const, text: message.text },
+        ...message.images.map((image) => ({
+          type: "image_url" as const,
+          image_url: { url: `data:${image.mimeType};base64,${image.data}` },
+        })),
+      ],
+    }
+  }
+
   return {
     role: "tool",
     tool_call_id: message.toolCallId,

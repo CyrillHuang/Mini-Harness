@@ -12,10 +12,17 @@ export type ToolExecution = Readonly<{
   cwd?: string
 }>
 
+/** 工具返回的可选图片附件（如 read 工具读取 PNG/JPEG/WebP/GIF）。 */
+export type ImageAttachment = Readonly<{
+  mimeType: "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+  data: string
+}>
+
 /** 工具流水线统一返回的结果。 */
 export type ToolExecutionResult = {
   text: string
   isError: boolean
+  images?: readonly ImageAttachment[]
 }
 
 export type UserMessage = {
@@ -28,6 +35,7 @@ export type ToolResult = {
   toolCallId: string
   text: string
   isError: boolean
+  images?: readonly ImageAttachment[]
 }
 
 export type AssistantReply = {

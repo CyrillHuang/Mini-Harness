@@ -989,7 +989,20 @@ const eventDataRules: Record<keyof SessionEventMap, (data: unknown) => boolean> 
       result?.role === "tool" &&
       typeof result.toolCallId === "string" &&
       typeof result.text === "string" &&
-      typeof result.isError === "boolean"
+      typeof result.isError === "boolean" &&
+      (result.images === undefined ||
+        (Array.isArray(result.images) &&
+          result.images.every(
+            (img) =>
+              img !== null &&
+              typeof img === "object" &&
+              (img.mimeType === "image/png" ||
+                img.mimeType === "image/jpeg" ||
+                img.mimeType === "image/webp" ||
+                img.mimeType === "image/gif") &&
+              typeof img.data === "string" &&
+              img.data.length > 0,
+          )))
     )
   },
   "turn/start": isTurnBoundary,
